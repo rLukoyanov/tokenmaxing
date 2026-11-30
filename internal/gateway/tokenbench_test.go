@@ -269,6 +269,81 @@ func gatewayFlowTokens(t *testing.T, enc *tiktoken.Tiktoken, catalog []benchServ
 	return countTokens(enc, defsText), total
 }
 
+// directFlowTokensN estimates a client that sees every tool and calls one tool
+// N times: N+1 requests, each carrying all previous results.
+func directFlowTokensN(t *testing.T, enc *tiktoken.Tiktoken, catalog []benchServer, calls int) (defs, total int) {
+	t.Helper()
+	target := catalog[len(catalog)/2]
+	targetTool := target.tools[len(target.tools)/2]
+
+	defsText := renderToolDefs(t, catalogTools(catalog))
+	history := defsText + "\n" + benchUserRequest
+	total = countTokens(enc, history)
+
+	call := fmt.Sprintf(`{"name":%q,"arguments":{"path":"/tmp/report.txt"}}`, targetTool.Name)
+	for i := 0; i < calls; i++ {
+		history += "\n" + call + "\n" + benchToolResult
+		total += countTokens(enc, history)
+	}
+	return countTokens(enc, defsText), total
+}
+
+// codeModeFlowTokens estimates the code-mode flow: search, API lookup, one
+// execute call, then the answer. Intermediate calls stay inside the script.
+func codeModeFlowTokens(t *testing.T, enc *tiktoken.Tiktoken, catalog []benchServer, session *mcp.ClientSession, calls int) (defs, total int) {
+	t.Helper()
+	target := catalog[len(catalog)/2]
+	targetTool := target.tools[len(target.tools)/2]
+
+	defsText := renderToolDefs(t, gatewayToolDefs(t, session))
+	history := defsText + "\n" + benchUserRequest
+	total = countTokens(enc, history)
+
+	search := fmt.Sprintf(`{"name":"search_servers","arguments":{"query":%q}}`, target.description)
+	searchResult, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "search_servers",
+		Arguments: map[string]any{"query": target.description},
+	})
+	if err != nil {
+		t.Fatalf("call search_servers: %v", err)
+	}
+	history += "\n" + search + "\n" + toolResultText(t, searchResult)
+	total += countTokens(enc, history)
+
+	apiCall := fmt.Sprintf(`{"name":"get_api","arguments":{"servers":[%q]}}`, target.name)
+	apiResult, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "get_api",
+		Arguments: map[string]any{"servers": []string{target.name}},
+	})
+	if err != nil {
+		t.Fatalf("call get_api: %v", err)
+	}
+	history += "\n" + apiCall + "\n" + toolResultText(t, apiResult)
+	total += countTokens(enc, history)
+
+	script := benchCodeModeScript(target.name, targetTool.Name, calls)
+	code, err := json.Marshal(script)
+	if err != nil {
+		t.Fatalf("marshal script: %v", err)
+	}
+	execute := fmt.Sprintf(`{"name":"execute","arguments":{"code":%s}}`, code)
+	history += "\n" + execute + "\n" + benchToolResult
+	total += countTokens(enc, history)
+
+	return countTokens(enc, defsText), total
+}
+
+func benchCodeModeScript(server, tool string, calls int) string {
+	call := fmt.Sprintf("await servers[%q][%q]({ \"path\": \"/tmp/report.txt\" })", server, tool)
+	var b strings.Builder
+	b.WriteString("const results = [];\n")
+	for i := 0; i < calls; i++ {
+		b.WriteString("results.push(" + call + ");\n")
+	}
+	b.WriteString("console.log(results[results.length - 1].text);\n")
+	return b.String()
+}
+
 type tokenScenario struct {
 	servers int
 	tools   int
@@ -338,6 +413,63 @@ func TestGatewayReducesFlowTokensForLargeCatalog(t *testing.T) {
 	if gatewayFlow >= directFlow {
 		t.Fatalf("gateway flow costs %d tokens, direct flow %d; gateway should be cheaper for 40 tools",
 			gatewayFlow, directFlow)
+	}
+}
+
+func TestCodeModeReducesToolDefinitionTokens(t *testing.T) {
+	enc := tokenEncoder(t)
+	catalog := buildCatalog(5, 8)
+	gw := NewWithOptions("test", registryFromCatalog(catalog), nil, Options{CodeMode: config.CodeModeOnly})
+	session := newTestClient(t, gw)
+
+	directDefs := countTokens(enc, renderToolDefs(t, catalogTools(catalog)))
+	codeDefs := countTokens(enc, renderToolDefs(t, gatewayToolDefs(t, session)))
+
+	if codeDefs >= directDefs {
+		t.Fatalf("code mode definitions cost %d tokens, direct catalog %d; code mode should be cheaper",
+			codeDefs, directDefs)
+	}
+}
+
+func TestCodeModeReducesChainedFlowTokens(t *testing.T) {
+	enc := tokenEncoder(t)
+	catalog := buildCatalog(5, 8)
+	gw := NewWithOptions("test", registryFromCatalog(catalog), nil, Options{CodeMode: config.CodeModeOnly})
+	session := newTestClient(t, gw)
+
+	_, directFlow := directFlowTokensN(t, enc, catalog, 3)
+	_, codeFlow := codeModeFlowTokens(t, enc, catalog, session, 3)
+
+	if codeFlow >= directFlow {
+		t.Fatalf("code-mode flow costs %d tokens, direct three-call flow %d; code mode should be cheaper",
+			codeFlow, directFlow)
+	}
+}
+
+func TestCodeModeTokenTable(t *testing.T) {
+	enc := tokenEncoder(t)
+
+	t.Logf("%-8s %6s %12s %12s %12s %12s %10s",
+		"catalog", "calls", "defs direct", "defs code", "flow direct", "flow code", "flow save")
+
+	for _, scenario := range []tokenScenario{{1, 1}, {5, 8}, {10, 10}} {
+		catalog := buildCatalog(scenario.servers, scenario.tools)
+		gw := NewWithOptions("test", registryFromCatalog(catalog), nil, Options{CodeMode: config.CodeModeOnly})
+		session := newTestClient(t, gw)
+
+		for _, calls := range []int{1, 3, 5} {
+			directDefs, directFlow := directFlowTokensN(t, enc, catalog, calls)
+			codeDefs, codeFlow := codeModeFlowTokens(t, enc, catalog, session, calls)
+			saving := 100 * (1 - float64(codeFlow)/float64(directFlow))
+
+			name := fmt.Sprintf("%dx%d", scenario.servers, scenario.tools)
+			t.Logf("%-8s %6d %12d %12d %12d %12d %9.1f%%",
+				name, calls, directDefs, codeDefs, directFlow, codeFlow, saving)
+
+			if codeDefs <= 0 || codeFlow <= 0 {
+				t.Fatalf("%s calls=%d: token counts must be positive", name, calls)
+			}
+		}
 	}
 }
 

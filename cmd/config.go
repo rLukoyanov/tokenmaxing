@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 
+	"github.com/rLukoyanov/tokenmaxing/internal/codemode"
 	"github.com/rLukoyanov/tokenmaxing/internal/config"
 	"github.com/spf13/cobra"
 )
@@ -24,7 +25,13 @@ var configValidateCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "%s: ok, %d MCP server(s) configured\n", path, len(cfg.Servers))
+		fmt.Fprintf(cmd.OutOrStdout(), "%s: ok, %d MCP server(s) configured, codeMode=%s\n",
+			path, len(cfg.Servers), cfg.CodeMode)
+		if cfg.CodeMode.Enabled() {
+			if _, err := codemode.LookPath(cfg.Deno()); err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %v\n", err)
+			}
+		}
 		return nil
 	},
 }

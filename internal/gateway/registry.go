@@ -108,6 +108,37 @@ func (r *Registry) Server(name string) (ServerInfo, bool) {
 	return entry.info, true
 }
 
+// Tools returns a copy of the indexed tools of a server. The second result is
+// false when the server is unknown.
+func (r *Registry) Tools(server string) ([]*mcp.Tool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	entry, ok := r.servers[server]
+	if !ok {
+		return nil, false
+	}
+	tools := make([]*mcp.Tool, len(entry.tools))
+	copy(tools, entry.tools)
+	return tools, true
+}
+
+// ConnectedServerNames returns the names of servers with an active tool index,
+// sorted alphabetically.
+func (r *Registry) ConnectedServerNames() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	names := make([]string, 0, len(r.servers))
+	for name, entry := range r.servers {
+		if entry.info.Connected {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
 // Servers returns all known servers sorted by name.
 func (r *Registry) Servers() []ServerInfo {
 	r.mu.RLock()

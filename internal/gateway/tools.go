@@ -4,48 +4,98 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/rLukoyanov/tokenmaxing/internal/config"
 )
 
+const discoveryInstructions = "Upstream tools are not listed directly. Use search_servers to find a server by capability, " +
+	"search_tools to find tools across connected servers, get_tool_details to read a tool's input schema, " +
+	"and call_tool to invoke it. Servers with autoConnect disabled are connected when you first target them."
+
+const codeInstructions = "Upstream tools are exposed as a TypeScript API. Use search_servers to find a server, " +
+	"get_api to read the TypeScript declarations for its tools, and execute to run async TypeScript that calls " +
+	"servers[server][tool](args). Sandboxed code has no network or filesystem access; only console output is returned. " +
+	"Servers with autoConnect disabled are connected when you request their API."
+
+// Options configures the tools the gateway advertises.
+type Options struct {
+	// CodeMode selects the interface: off, only or alongside.
+	CodeMode config.CodeMode
+	// DenoPath is the deno executable used by execute.
+	DenoPath string
+	// CodeTimeout bounds one execute run; zero uses the runner default.
+	CodeTimeout time.Duration
+	// MaxOutputBytes caps captured console output.
+	MaxOutputBytes int
+}
+
 // Gateway exposes discovery tools over MCP. Upstream tools are not listed
-// directly; they are found through search and invoked through call_tool.
+// directly; they are found through search and invoked through call_tool, or
+// through sandboxed code in code mode.
 type Gateway struct {
 	registry  *Registry
 	upstreams UpstreamProvider
 	server    *mcp.Server
+	options   Options
 }
 
 // New builds a gateway with the discovery and call tools registered. The
 // upstreams provider may be nil, in which case only already-indexed data is
 // searchable and call_tool fails.
 func New(version string, registry *Registry, upstreams UpstreamProvider) *Gateway {
+	return NewWithOptions(version, registry, upstreams, Options{})
+}
+
+// NewWithOptions builds a gateway for the configured code mode.
+func NewWithOptions(version string, registry *Registry, upstreams UpstreamProvider, opts Options) *Gateway {
 	if registry == nil {
 		registry = NewRegistry()
 	}
+	opts.CodeMode = normalizeCodeMode(opts.CodeMode)
 
+	instructions := discoveryInstructions
+	if opts.CodeMode.Enabled() {
+		instructions = codeInstructions
+	}
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:        "tokenmaxing",
 		Title:       "tokenmaxing",
 		Description: "Proxy that reduces token consumption by exposing upstream MCP tools on demand",
 		Version:     version,
-	}, &mcp.ServerOptions{
-		Instructions: "Upstream tools are not listed directly. Use search_servers to find a server by capability, " +
-			"search_tools to find tools across connected servers, get_tool_details to read a tool's input schema, " +
-			"and call_tool to invoke it. Servers with autoConnect disabled are connected when you first target them.",
-	})
+	}, &mcp.ServerOptions{Instructions: instructions})
 
-	g := &Gateway{registry: registry, upstreams: upstreams, server: server}
+	g := &Gateway{registry: registry, upstreams: upstreams, server: server, options: opts}
 
-	mcp.AddTool(server, &mcp.Tool{
+	if opts.CodeMode == config.CodeModeOnly {
+		g.registerSearchServers()
+	} else {
+		g.registerDiscoveryTools()
+	}
+	if opts.CodeMode.Enabled() {
+		g.registerCodeTools()
+	}
+	return g
+}
+
+// registerSearchServers registers only the server lookup used to orient the
+// model in code mode.
+func (g *Gateway) registerSearchServers() {
+	mcp.AddTool(g.server, &mcp.Tool{
 		Name: "search_servers",
 		Description: "Search the upstream MCP servers configured for this proxy by name and description. " +
 			"Returns compact summaries. Start here when you need a capability and do not know which server provides it. " +
-			"Servers with connected=false can still be used: target them by name to connect on demand.",
+			"Servers with connected=false can still be used: name them in get_api to connect on demand.",
 		Annotations: readOnlyAnnotations(),
 	}, g.searchServers)
+}
 
-	mcp.AddTool(server, &mcp.Tool{
+// registerDiscoveryTools registers search and direct call tools.
+func (g *Gateway) registerDiscoveryTools() {
+	g.registerSearchServers()
+
+	mcp.AddTool(g.server, &mcp.Tool{
 		Name: "search_tools",
 		Description: "Search tools across the upstream MCP servers by name and description. " +
 			"Optionally restrict the search to one server; naming a disconnected server connects it first. " +
@@ -53,7 +103,7 @@ func New(version string, registry *Registry, upstreams UpstreamProvider) *Gatewa
 		Annotations: readOnlyAnnotations(),
 	}, g.searchTools)
 
-	mcp.AddTool(server, &mcp.Tool{
+	mcp.AddTool(g.server, &mcp.Tool{
 		Name: "get_tool_details",
 		Description: "Get the full description and input schema of a tool on an upstream server. " +
 			"Pass an exact tool name, or a substring when the exact name is unknown. " +
@@ -61,13 +111,20 @@ func New(version string, registry *Registry, upstreams UpstreamProvider) *Gatewa
 		Annotations: readOnlyAnnotations(),
 	}, g.getToolDetails)
 
-	mcp.AddTool(server, &mcp.Tool{
+	mcp.AddTool(g.server, &mcp.Tool{
 		Name: "call_tool",
 		Description: "Invoke a tool on an upstream MCP server and return its result unchanged, including structured content. " +
 			"A disconnected server (autoConnect=false) is connected on demand. Use search_tools and get_tool_details first.",
 	}, g.callTool)
+}
 
-	return g
+func normalizeCodeMode(mode config.CodeMode) config.CodeMode {
+	switch mode {
+	case config.CodeModeOnly, config.CodeModeAlongside:
+		return mode
+	default:
+		return config.CodeModeOff
+	}
 }
 
 // Server returns the MCP server exposing the discovery tools.
