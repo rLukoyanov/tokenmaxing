@@ -7,12 +7,19 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/rLukoyanov/tokenmaxing/internal/codemode"
 	"github.com/rLukoyanov/tokenmaxing/internal/config"
 	"github.com/rLukoyanov/tokenmaxing/internal/gateway"
 	"github.com/spf13/cobra"
+)
+
+var (
+	codeModeFlag string
+	denoFlag     string
 )
 
 var serveCmd = &cobra.Command{
@@ -53,16 +60,39 @@ Servers with "autoConnect": false are connected on demand.`,
 			return errors.New("no upstream MCP servers could be connected")
 		}
 
+		mode := cfg.CodeMode
+		if codeModeFlag != "" {
+			parsed, err := config.ParseCodeMode(codeModeFlag)
+			if err != nil {
+				return err
+			}
+			mode = parsed
+		}
+		denoPath := cfg.Deno()
+		if denoFlag != "" {
+			denoPath = strings.TrimSpace(denoFlag)
+		}
+		if mode.Enabled() {
+			if _, err := codemode.LookPath(denoPath); err != nil {
+				return err
+			}
+		}
+
 		slog.Info("tokenmaxing gateway ready",
 			"config", path,
 			"configured", len(cfg.Servers),
 			"connected", connected,
+			"codeMode", mode,
+			"deno", denoPath,
 		)
 
-		return gateway.New(version, upstreams.Registry(), upstreams).Run(ctx, &mcp.StdioTransport{})
+		opts := gateway.Options{CodeMode: mode, DenoPath: denoPath}
+		return gateway.NewWithOptions(version, upstreams.Registry(), upstreams, opts).Run(ctx, &mcp.StdioTransport{})
 	},
 }
 
 func init() {
+	serveCmd.Flags().StringVar(&codeModeFlag, "code-mode", "", "interface to expose: off, only or alongside (overrides config)")
+	serveCmd.Flags().StringVar(&denoFlag, "deno", "", "path to the deno executable used by code mode")
 	rootCmd.AddCommand(serveCmd)
 }

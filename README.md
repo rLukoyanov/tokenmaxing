@@ -20,6 +20,10 @@ schema, and then calls the upstream tool — all through the proxy.
 - Connects servers at startup or lazily, per server (`autoConnect`).
 - A broken upstream does not take the proxy down: it is reported as
   disconnected with its error.
+- Optional **code mode**: converts upstream tool schemas into a TypeScript API
+  and runs model-written code in a Deno sandbox (`search_servers`, `get_api`,
+  `execute`). Multiple upstream calls can be chained inside one script without
+  passing intermediate results through the model context.
 
 ## Quick start
 
@@ -56,7 +60,7 @@ Validate it:
 
 ```bash
 ./tokenmaxing config validate --config ./config.json
-# config.json: ok, 2 MCP server(s) configured
+# config.json: ok, 2 MCP server(s) configured, codeMode=off
 ```
 
 ## Connecting a client
@@ -94,6 +98,8 @@ configurations can be reused.
 
 ```json
 {
+  "codeMode": "off",
+  "denoPath": "deno",
   "mcpServers": {
     "<name>": {
       "command": "npx",
@@ -111,6 +117,15 @@ configurations can be reused.
   }
 }
 ```
+
+Top-level fields:
+
+| Field | Description |
+|---|---|
+| `codeMode` | `off` (default), `only`, or `alongside`. Selects the interface described in [Code mode](#code-mode). |
+| `denoPath` | Path to the Deno executable used by code mode. Defaults to `deno` from `PATH`. |
+
+Per-server fields:
 
 | Field | Applies to | Description |
 |---|---|---|
@@ -204,6 +219,129 @@ call_tool        {"server": "filesystem", "tool": "read_file",
   → upstream result
 ```
 
+## Code mode
+
+Code mode replaces direct tool calling with a generated TypeScript API and a
+sandboxed executor, following Cloudflare's
+[Code Mode](https://blog.cloudflare.com/code-mode/) approach. Instead of
+discovering a tool, reading its schema, and calling it over several model
+turns, the model reads the TypeScript declarations once and writes a script
+that makes all the calls. Intermediate results stay inside the script and never
+re-enter the model context.
+
+### Requirements
+
+Deno is not bundled. Install it and make sure `deno` is on `PATH` (or set
+`denoPath` / `--deno`):
+
+```bash
+brew install deno          # macOS
+deno --version
+```
+
+Code mode is off by default. Enable it in the config:
+
+```json
+{ "codeMode": "only", "mcpServers": { "...": {} } }
+```
+
+or on the command line (overrides the config):
+
+```bash
+./tokenmaxing serve --config ./config.json --code-mode only
+./tokenmaxing serve --config ./config.json --code-mode only --deno /opt/homebrew/bin/deno
+```
+
+`serve` fails at startup with a clear error if code mode is enabled and Deno
+cannot be found. This matters for GUI-launched MCP clients with a minimal
+`PATH`; use an absolute `--deno` path there.
+
+### Tool matrix
+
+| Mode | Advertised tools |
+|---|---|
+| `off` (default) | `search_servers`, `search_tools`, `get_tool_details`, `call_tool` |
+| `only` | `search_servers`, `get_api`, `execute` |
+| `alongside` | all six tools above |
+
+### `get_api`
+
+Returns TypeScript declarations for the requested servers. It connects
+`autoConnect: false` servers on demand, like the discovery tools do. Omitting
+`servers` describes every connected server; `tools` filters by exact name.
+
+```json
+{ "servers": ["filesystem"] }
+```
+
+The result is text such as:
+
+```ts
+declare const servers: {
+  filesystem: {
+    /** Read a file from disk */
+    read_file(input: Tokenmaxing.FilesystemReadFileInput): Promise<Tokenmaxing.CallResult>;
+  };
+};
+```
+
+Non-identifier server or tool names are declared as quoted properties and are
+called with bracket notation: `servers["my-server"]["read-file"]({...})`.
+
+### `execute`
+
+Runs async TypeScript in a fresh Deno process:
+
+```json
+{
+  "code": "const r = await servers.filesystem.read_file({ path: \"/tmp/notes.txt\" });\nconsole.log(r.text);",
+  "timeoutMs": 30000
+}
+```
+
+- Tools return Promises, so `Promise.all` works and calls run in parallel.
+- Results have the shape `{ text, structuredContent?, isError?, content? }`;
+  `text` joins all text blocks.
+- Only `console.log/info/warn/error/debug` output is returned. The value of
+  `return` and the final expression are not returned.
+- TypeScript type annotations are stripped by Deno; `import`, `export`,
+  `require`, `Deno.*`, and dynamic `import(...)` are rejected. Call upstream
+  tools through `servers[...]` instead.
+- `timeoutMs` defaults to 30000 and is clamped to 120000. Each run has a
+  100-call limit.
+- `get_api` output is capped at 256 KiB; request fewer servers or filter with
+  `tools` when a catalog is larger.
+- The tool result is marked as an error when the script throws, the deadline
+  passes, or the sandbox cannot start.
+
+### Security model
+
+Each `execute` call gets a new Deno process with **all permissions denied**:
+no network, filesystem reads or writes, environment access, subprocesses, or
+FFI. The only way out is the `servers` bridge back to the proxy, which holds
+the upstream credentials. The `Deno` global is hidden from user code, `eval`
+and `Function` are disabled, the protocol uses marker-prefixed JSON lines, and
+output is capped at 64 KiB.
+Scripts are written to a `0700` temporary directory, removed after the run,
+and killed at the deadline.
+
+Residual risks: the sandbox is bounded by the timeout, not by a memory limit;
+and it trusts the local `deno` binary on `PATH` (pin it with `denoPath` if
+needed).
+
+### Typical flow
+
+```
+search_servers   {"query": "filesystem"}
+  → filesystem: connected=true, toolCount=2
+
+get_api          {"servers": ["filesystem"]}
+  → TypeScript declarations
+
+execute          {"code": "const a = await servers.filesystem.read_file({path:\"/tmp/a\"});\nconst b = await servers.filesystem.read_file({path:\"/tmp/b\"});\nconsole.log(a.text.length, b.text.length)", "timeoutMs": 30000}
+  → console output
+```
+
 ## Logging and troubleshooting
 
 - Logs go to **stderr**; stdout is reserved for the MCP protocol. They appear in
@@ -229,6 +367,13 @@ call_tool        {"server": "filesystem", "tool": "read_file",
 - `call_tool` relays results unchanged — result compression is not implemented.
 - There is no runtime enable/disable tool; `autoConnect` controls whether a
   server starts connected.
+- Code mode requires a Deno executable and a restart to change modes. The
+  sandbox exposes only servers that are already connected, so call `get_api`
+  for `autoConnect: false` servers before `execute`.
+- Sandbox resource use is bounded by the execution timeout and output cap, not
+  by a hard memory limit.
+- Sandboxed code cannot import modules; it reaches upstream tools only through
+  `servers[...]`.
 
 ## Measuring token savings
 
@@ -259,6 +404,26 @@ The gateway pays a fixed discovery overhead. Definition tokens already drop at
 around 12 tools, but the full flow only becomes cheaper once the catalog is
 large: at 40 tools it saves about a third, and at 100 tools about 72%.
 
+`TestCodeModeTokenTable` applies the same tokenizer to code mode. Its flow is
+four requests regardless of how many upstream calls the script makes
+(`search_servers`, `get_api`, `execute`, answer), and intermediate results stay
+inside the script:
+
+| catalog | calls | defs direct | defs code | flow direct | flow code | flow saved |
+|---|--:|--:|--:|--:|--:|--:|
+| 1×1 | 1 | 84 | 627 | 298 | 3371 | −1031% |
+| 5×8 | 1 | 4203 | 627 | 8536 | 5563 | 35% |
+| 5×8 | 3 | 4203 | 627 | 17480 | 5619 | 68% |
+| 5×8 | 5 | 4203 | 627 | 26832 | 5675 | 79% |
+| 10×10 | 3 | 10511 | 627 | 42712 | 6233 | 85% |
+| 10×10 | 5 | 10511 | 627 | 64680 | 6291 | 90% |
+
+Code mode has a lower fixed definition cost than discovery (627 vs 867 tokens
+for three tools) but a much higher one than a tiny direct catalog (84 tokens),
+so catalogs with a single tool still do not benefit. Its advantage grows with
+chaining: the more calls a task needs, the more the direct and discovery flows
+pay to round-trip intermediate results.
+
 ## Development
 
 ```bash
@@ -275,4 +440,5 @@ cmd/                        Cobra commands: serve, config, version
 internal/config/            configuration parsing, validation, path resolution
 internal/upstream/          MCP client connections (stdio, HTTP)
 internal/gateway/           tool index, discovery tools, lazy connections
+internal/codemode/          TypeScript generation and the Deno sandbox
 ```
