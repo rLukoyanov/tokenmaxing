@@ -96,71 +96,21 @@ func TestSearchServersSkipsNonMatches(t *testing.T) {
 	}
 }
 
-func TestSearchToolsAcrossServers(t *testing.T) {
+func TestToolsReturnsServerCopy(t *testing.T) {
 	registry := fixtureRegistry()
 
-	got := registry.SearchTools("pull request", "", 5)
-	if len(got) < 2 {
-		t.Fatalf("SearchTools() returned %d tools, want at least 2", len(got))
+	tools, ok := registry.Tools("filesystem")
+	if !ok || len(tools) != 2 {
+		t.Fatalf("Tools(filesystem) = %d tools, %v; want 2, true", len(tools), ok)
 	}
-	if got[0].Name != "create_pull_request" || got[0].Server != "github" {
-		t.Fatalf("SearchTools()[0] = %+v, want github/create_pull_request", got[0])
+	tools[0] = nil
+	again, _ := registry.Tools("filesystem")
+	if again[0] == nil {
+		t.Fatal("Tools() returned the internal slice instead of a copy")
 	}
-}
 
-func TestSearchToolsServerFilter(t *testing.T) {
-	registry := fixtureRegistry()
-
-	got := registry.SearchTools("file", "filesystem", 5)
-	if len(got) != 2 {
-		t.Fatalf("SearchTools() returned %d tools, want 2", len(got))
-	}
-	for _, tool := range got {
-		if tool.Server != "filesystem" {
-			t.Fatalf("SearchTools() returned tool from %q, want only filesystem", tool.Server)
-		}
-	}
-}
-
-func TestSearchToolsExcludesDisconnectedServers(t *testing.T) {
-	registry := fixtureRegistry()
-
-	for _, tool := range registry.SearchTools("", "", 50) {
-		if tool.Server == "broken" {
-			t.Fatalf("SearchTools() returned %+v from a disconnected server", tool)
-		}
-	}
-}
-
-func TestToolDetailsExactMatch(t *testing.T) {
-	registry := fixtureRegistry()
-
-	got := registry.ToolDetails("", "read_file")
-	if len(got) != 1 {
-		t.Fatalf("ToolDetails() returned %d tools, want 1", len(got))
-	}
-	if got[0].Server != "filesystem" || got[0].Name != "read_file" {
-		t.Fatalf("ToolDetails() = %+v, want filesystem/read_file", got[0])
-	}
-	if got[0].InputSchema == nil {
-		t.Fatal("ToolDetails() lost the input schema")
-	}
-}
-
-func TestToolDetailsSubstringFallback(t *testing.T) {
-	registry := fixtureRegistry()
-
-	got := registry.ToolDetails("", "FILE")
-	if len(got) != 2 {
-		t.Fatalf("ToolDetails() returned %d tools, want 2", len(got))
-	}
-}
-
-func TestToolDetailsServerFilter(t *testing.T) {
-	registry := fixtureRegistry()
-
-	if got := registry.ToolDetails("github", "read_file"); len(got) != 0 {
-		t.Fatalf("ToolDetails(github, read_file) = %+v, want no matches", got)
+	if _, ok := registry.Tools("unknown"); ok {
+		t.Fatal("Tools(unknown) reported the server as known")
 	}
 }
 
@@ -170,8 +120,8 @@ func TestMarkErrorClearsTools(t *testing.T) {
 	registry.MarkConnected("filesystem", []*mcp.Tool{{Name: "read_file"}})
 	registry.MarkError("filesystem", errors.New("gone"))
 
-	if got := registry.SearchTools("", "", 5); len(got) != 0 {
-		t.Fatalf("SearchTools() after MarkError returned %+v, want no tools", got)
+	if tools, ok := registry.Tools("filesystem"); !ok || len(tools) != 0 {
+		t.Fatalf("Tools() after MarkError = %d tools, %v; want 0, true", len(tools), ok)
 	}
 	servers := registry.Servers()
 	if len(servers) != 1 || servers[0].Connected || servers[0].Error != "gone" {

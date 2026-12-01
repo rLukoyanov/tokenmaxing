@@ -21,7 +21,7 @@
 //
 // A server either runs as a local process ("command") or is reached over
 // HTTP/SSE ("url"); exactly one of the two must be set. "description" is
-// optional metadata for discovery. "autoConnect" defaults to true: set it to
+// optional metadata used by search_servers. "autoConnect" defaults to true: set it to
 // false to keep a server disconnected at startup so its tools are only loaded
 // when the model explicitly targets it. Unknown fields are ignored so existing
 // Claude Desktop configuration files can be reused as-is.
@@ -41,48 +41,13 @@ import (
 	"strings"
 )
 
-// CodeMode controls whether upstream tools are reached through code execution
-// instead of direct tool calls.
-type CodeMode string
-
-const (
-	// CodeModeOff keeps the discovery tools as the only interface.
-	CodeModeOff CodeMode = "off"
-	// CodeModeOnly exposes search_servers, get_api and execute instead of the
-	// discovery and call tools.
-	CodeModeOnly CodeMode = "only"
-	// CodeModeAlongside adds get_api and execute to the discovery tools.
-	CodeModeAlongside CodeMode = "alongside"
-)
-
-// Enabled reports whether code mode is active.
-func (m CodeMode) Enabled() bool {
-	return m == CodeModeOnly || m == CodeModeAlongside
-}
-
-// ParseCodeMode normalizes a code mode value. An empty value means off.
-func ParseCodeMode(value string) (CodeMode, error) {
-	mode := CodeMode(strings.ToLower(strings.TrimSpace(value)))
-	switch mode {
-	case "", CodeModeOff:
-		return CodeModeOff, nil
-	case CodeModeOnly, CodeModeAlongside:
-		return mode, nil
-	default:
-		return "", fmt.Errorf("codeMode %q must be one of %q, %q or %q",
-			value, CodeModeOff, CodeModeOnly, CodeModeAlongside)
-	}
-}
-
 // Config is the root of the configuration file.
 type Config struct {
 	// Servers maps a user-chosen server name to its connection settings.
 	Servers map[string]Server `json:"mcpServers"`
 
-	// CodeMode selects the interface exposed to clients. It defaults to "off".
-	CodeMode CodeMode `json:"codeMode,omitempty"`
-	// DenoPath is the deno executable used by code mode. It defaults to "deno"
-	// resolved from PATH.
+	// DenoPath is the deno executable used by the sandbox. It defaults to
+	// "deno" resolved from PATH.
 	DenoPath string `json:"denoPath,omitempty"`
 }
 
@@ -182,11 +147,6 @@ func (c *Config) Validate() error {
 	}
 
 	var errs []error
-	if mode, err := ParseCodeMode(string(c.CodeMode)); err != nil {
-		errs = append(errs, err)
-	} else {
-		c.CodeMode = mode
-	}
 	for name, server := range c.Servers {
 		if strings.TrimSpace(name) == "" {
 			errs = append(errs, errors.New("server name must not be empty"))

@@ -193,82 +193,6 @@ const benchToolResult = "Quarterly report: revenue grew 12% year over year, gros
 
 const benchUserRequest = "Please read the file /tmp/report.txt and summarize the key numbers."
 
-// directFlowTokens estimates input tokens for a client that sees every
-// upstream tool: two requests (tool call, then final answer).
-func directFlowTokens(t *testing.T, enc *tiktoken.Tiktoken, catalog []benchServer) (defs, total int) {
-	t.Helper()
-	target := catalog[len(catalog)/2]
-	targetTool := target.tools[len(target.tools)/2]
-
-	defsText := renderToolDefs(t, catalogTools(catalog))
-	toolCall := fmt.Sprintf(`{"name":%q,"arguments":{"path":"/tmp/report.txt"}}`, targetTool.Name)
-
-	first := defsText + "\n" + benchUserRequest
-	second := first + "\n" + toolCall + "\n" + benchToolResult
-
-	return countTokens(enc, defsText), countTokens(enc, first) + countTokens(enc, second)
-}
-
-// gatewayFlowTokens estimates input tokens for the same task through the
-// gateway: discovery, schema lookup, then the tool call.
-func gatewayFlowTokens(t *testing.T, enc *tiktoken.Tiktoken, catalog []benchServer, session *mcp.ClientSession) (defs, total int) {
-	t.Helper()
-
-	target := catalog[len(catalog)/2]
-	targetTool := target.tools[len(target.tools)/2]
-
-	defsText := renderToolDefs(t, gatewayToolDefs(t, session))
-	history := defsText + "\n" + benchUserRequest
-	total = countTokens(enc, history)
-
-	steps := []struct {
-		call   string
-		result *mcp.CallToolResult
-	}{
-		{
-			call: fmt.Sprintf(`{"name":"search_servers","arguments":{"query":%q,"limit":3}}`, target.description),
-			// result below
-		},
-		{
-			call: fmt.Sprintf(`{"name":"search_tools","arguments":{"query":%q,"server":%q,"limit":3}}`,
-				targetTool.Description, target.name),
-		},
-		{
-			call: fmt.Sprintf(`{"name":"get_tool_details","arguments":{"tool":%q,"server":%q}}`,
-				targetTool.Name, target.name),
-		},
-	}
-
-	requests := []map[string]any{
-		{"query": target.description, "limit": 3},
-		{"query": targetTool.Description, "server": target.name, "limit": 3},
-		{"tool": targetTool.Name, "server": target.name},
-	}
-	names := []string{"search_servers", "search_tools", "get_tool_details"}
-
-	for i, name := range names {
-		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
-			Name:      name,
-			Arguments: requests[i],
-		})
-		if err != nil {
-			t.Fatalf("call %s: %v", name, err)
-		}
-		steps[i].result = result
-	}
-
-	for _, step := range steps {
-		history += "\n" + step.call + "\n" + toolResultText(t, step.result)
-		total += countTokens(enc, history)
-	}
-
-	finalCall := fmt.Sprintf(`{"name":"call_tool","arguments":{"server":%q,"tool":%q,"arguments":{"path":"/tmp/report.txt"}}}`, target.name, targetTool.Name)
-	history += "\n" + finalCall + "\n" + benchToolResult
-	total += countTokens(enc, history)
-
-	return countTokens(enc, defsText), total
-}
-
 // directFlowTokensN estimates a client that sees every tool and calls one tool
 // N times: N+1 requests, each carrying all previous results.
 func directFlowTokensN(t *testing.T, enc *tiktoken.Tiktoken, catalog []benchServer, calls int) (defs, total int) {
@@ -349,77 +273,10 @@ type tokenScenario struct {
 	tools   int
 }
 
-func TestTokenSpendWithAndWithoutGateway(t *testing.T) {
-	enc := tokenEncoder(t)
-
-	scenarios := []tokenScenario{
-		{1, 1},
-		{1, 4},
-		{2, 4},
-		{3, 4},
-		{5, 8},
-		{10, 10},
-	}
-
-	t.Logf("%-8s %12s %12s %10s %12s %12s %10s",
-		"catalog", "defs direct", "defs gw", "defs save", "flow direct", "flow gw", "flow save")
-
-	for _, scenario := range scenarios {
-		name := fmt.Sprintf("%dx%d", scenario.servers, scenario.tools)
-		catalog := buildCatalog(scenario.servers, scenario.tools)
-		registry := registryFromCatalog(catalog)
-		gw := New("test", registry, nil)
-		session := newTestClient(t, gw)
-
-		directDefs, directFlow := directFlowTokens(t, enc, catalog)
-		gatewayDefs, gatewayFlow := gatewayFlowTokens(t, enc, catalog, session)
-
-		defsSaving := 100 * (1 - float64(gatewayDefs)/float64(directDefs))
-		flowSaving := 100 * (1 - float64(gatewayFlow)/float64(directFlow))
-
-		t.Logf("%-8s %12d %12d %9.1f%% %12d %12d %9.1f%%",
-			name, directDefs, gatewayDefs, defsSaving, directFlow, gatewayFlow, flowSaving)
-
-		if gatewayDefs <= 0 || gatewayFlow <= 0 {
-			t.Fatalf("%s: token counts must be positive", name)
-		}
-	}
-}
-
-func TestGatewayReducesToolDefinitionTokens(t *testing.T) {
-	enc := tokenEncoder(t)
-	catalog := buildCatalog(5, 8)
-	gw := New("test", registryFromCatalog(catalog), nil)
-	session := newTestClient(t, gw)
-
-	directDefs := countTokens(enc, renderToolDefs(t, catalogTools(catalog)))
-	gatewayDefs := countTokens(enc, renderToolDefs(t, gatewayToolDefs(t, session)))
-
-	if gatewayDefs >= directDefs {
-		t.Fatalf("gateway tool definitions cost %d tokens, direct catalog %d; gateway should be cheaper",
-			gatewayDefs, directDefs)
-	}
-}
-
-func TestGatewayReducesFlowTokensForLargeCatalog(t *testing.T) {
-	enc := tokenEncoder(t)
-	catalog := buildCatalog(5, 8)
-	gw := New("test", registryFromCatalog(catalog), nil)
-	session := newTestClient(t, gw)
-
-	_, directFlow := directFlowTokens(t, enc, catalog)
-	_, gatewayFlow := gatewayFlowTokens(t, enc, catalog, session)
-
-	if gatewayFlow >= directFlow {
-		t.Fatalf("gateway flow costs %d tokens, direct flow %d; gateway should be cheaper for 40 tools",
-			gatewayFlow, directFlow)
-	}
-}
-
 func TestCodeModeReducesToolDefinitionTokens(t *testing.T) {
 	enc := tokenEncoder(t)
 	catalog := buildCatalog(5, 8)
-	gw := NewWithOptions("test", registryFromCatalog(catalog), nil, Options{CodeMode: config.CodeModeOnly})
+	gw := New("test", registryFromCatalog(catalog), nil)
 	session := newTestClient(t, gw)
 
 	directDefs := countTokens(enc, renderToolDefs(t, catalogTools(catalog)))
@@ -434,7 +291,7 @@ func TestCodeModeReducesToolDefinitionTokens(t *testing.T) {
 func TestCodeModeReducesChainedFlowTokens(t *testing.T) {
 	enc := tokenEncoder(t)
 	catalog := buildCatalog(5, 8)
-	gw := NewWithOptions("test", registryFromCatalog(catalog), nil, Options{CodeMode: config.CodeModeOnly})
+	gw := New("test", registryFromCatalog(catalog), nil)
 	session := newTestClient(t, gw)
 
 	_, directFlow := directFlowTokensN(t, enc, catalog, 3)
@@ -454,7 +311,7 @@ func TestCodeModeTokenTable(t *testing.T) {
 
 	for _, scenario := range []tokenScenario{{1, 1}, {5, 8}, {10, 10}} {
 		catalog := buildCatalog(scenario.servers, scenario.tools)
-		gw := NewWithOptions("test", registryFromCatalog(catalog), nil, Options{CodeMode: config.CodeModeOnly})
+		gw := New("test", registryFromCatalog(catalog), nil)
 		session := newTestClient(t, gw)
 
 		for _, calls := range []int{1, 3, 5} {
@@ -470,20 +327,5 @@ func TestCodeModeTokenTable(t *testing.T) {
 				t.Fatalf("%s calls=%d: token counts must be positive", name, calls)
 			}
 		}
-	}
-}
-
-func TestGatewayCostsMoreForTinyCatalog(t *testing.T) {
-	enc := tokenEncoder(t)
-	catalog := buildCatalog(1, 1)
-	gw := New("test", registryFromCatalog(catalog), nil)
-	session := newTestClient(t, gw)
-
-	_, directFlow := directFlowTokens(t, enc, catalog)
-	_, gatewayFlow := gatewayFlowTokens(t, enc, catalog, session)
-
-	if gatewayFlow <= directFlow {
-		t.Fatalf("gateway flow costs %d tokens, direct flow %d; discovery overhead should dominate for 1 tool",
-			gatewayFlow, directFlow)
 	}
 }

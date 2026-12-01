@@ -25,12 +25,10 @@ var configValidateCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "%s: ok, %d MCP server(s) configured, codeMode=%s\n",
-			path, len(cfg.Servers), cfg.CodeMode)
-		if cfg.CodeMode.Enabled() {
-			if _, err := codemode.LookPath(cfg.Deno()); err != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %v\n", err)
-			}
+		fmt.Fprintf(cmd.OutOrStdout(), "%s: ok, %d MCP server(s) configured, deno=%s\n",
+			path, len(cfg.Servers), cfg.Deno())
+		if _, err := codemode.LookPath(cfg.Deno()); err != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "warning: %v\n", err)
 		}
 		return nil
 	},

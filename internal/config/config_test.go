@@ -156,40 +156,6 @@ func TestAutoConnect(t *testing.T) {
 	}
 }
 
-func TestCodeMode(t *testing.T) {
-	tests := []struct {
-		name    string
-		data    string
-		want    CodeMode
-		wantErr string
-	}{
-		{name: "defaults to off", data: `{"mcpServers":{}}`, want: CodeModeOff},
-		{name: "explicit off", data: `{"codeMode":"off","mcpServers":{}}`, want: CodeModeOff},
-		{name: "only", data: `{"codeMode":"only","mcpServers":{}}`, want: CodeModeOnly},
-		{name: "alongside", data: `{"codeMode":"alongside","mcpServers":{}}`, want: CodeModeAlongside},
-		{name: "case insensitive", data: `{"codeMode":"ONLY","mcpServers":{}}`, want: CodeModeOnly},
-		{name: "invalid", data: `{"codeMode":"sometimes","mcpServers":{}}`, wantErr: "codeMode"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg, err := Parse([]byte(tt.data))
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("Parse() error = %v, want it to contain %q", err, tt.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("Parse() error = %v", err)
-			}
-			if cfg.CodeMode != tt.want {
-				t.Fatalf("CodeMode = %q, want %q", cfg.CodeMode, tt.want)
-			}
-		})
-	}
-}
-
 func TestDenoPath(t *testing.T) {
 	cfg, err := Parse([]byte(`{"denoPath":"/opt/deno","mcpServers":{}}`))
 	if err != nil {
@@ -205,19 +171,6 @@ func TestDenoPath(t *testing.T) {
 	}
 	if empty.Deno() != "deno" {
 		t.Fatalf("Deno() = %q, want deno", empty.Deno())
-	}
-}
-
-func TestCodeModeEnabled(t *testing.T) {
-	for mode, want := range map[CodeMode]bool{
-		CodeModeOff:       false,
-		CodeModeOnly:      true,
-		CodeModeAlongside: true,
-		"":                false,
-	} {
-		if got := mode.Enabled(); got != want {
-			t.Fatalf("CodeMode(%q).Enabled() = %v, want %v", mode, got, want)
-		}
 	}
 }
 

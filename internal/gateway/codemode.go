@@ -18,7 +18,7 @@ const (
 	maxAPIBytes           = 256 << 10
 )
 
-// registerCodeTools advertises the code-mode interface: API discovery plus a
+// registerCodeTools advertises the code-mode interface: an API lookup plus a
 // sandboxed TypeScript runner.
 func (g *Gateway) registerCodeTools() {
 	mcp.AddTool(g.server, &mcp.Tool{

@@ -57,9 +57,9 @@ func TestUpstreamsConnectAutoAndLazy(t *testing.T) {
 		t.Fatalf("ConnectAuto() connected %d servers, want 1", got)
 	}
 
-	tools := upstreams.Registry().SearchTools("", "helper", 10)
-	if len(tools) != 1 || tools[0].Name != "echo" {
-		t.Fatalf("SearchTools(helper) = %+v, want the echo tool", tools)
+	tools, ok := upstreams.Registry().Tools("helper")
+	if !ok || len(tools) != 1 || tools[0].Name != "echo" {
+		t.Fatalf("Tools(helper) = %+v, %v; want the echo tool", tools, ok)
 	}
 
 	infos := map[string]ServerInfo{}
@@ -83,9 +83,9 @@ func TestUpstreamsConnectAutoAndLazy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Ensure(lazy) error = %v", err)
 	}
-	tools = upstreams.Registry().SearchTools("", "lazy", 10)
-	if len(tools) != 1 || tools[0].Name != "echo" {
-		t.Fatalf("SearchTools(lazy) = %+v, want the echo tool after connecting", tools)
+	tools, ok = upstreams.Registry().Tools("lazy")
+	if !ok || len(tools) != 1 || tools[0].Name != "echo" {
+		t.Fatalf("Tools(lazy) = %+v, %v; want the echo tool after connecting", tools, ok)
 	}
 
 	second, err := upstreams.Ensure(ctx, "lazy")
@@ -98,42 +98,5 @@ func TestUpstreamsConnectAutoAndLazy(t *testing.T) {
 
 	if _, err := upstreams.Ensure(ctx, "unknown"); err == nil {
 		t.Fatal("Ensure(unknown) = nil, want error")
-	}
-}
-
-func TestGatewayCallToolOverStdio(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	upstreams := NewUpstreams("test", map[string]config.Server{
-		"helper": {
-			Command: os.Args[0],
-			Args:    []string{"-test.run=TestUpstreamHelperServer"},
-			Env:     map[string]string{"TOKENMAXING_TEST_UPSTREAM": "1"},
-		},
-	})
-	t.Cleanup(func() { _ = upstreams.Close() })
-
-	if got := upstreams.ConnectAuto(ctx); got != 1 {
-		t.Fatalf("ConnectAuto() connected %d servers, want 1", got)
-	}
-
-	gw := New("test", upstreams.Registry(), upstreams)
-	session := newTestClient(t, gw)
-
-	result := callTool(t, session, "call_tool", map[string]any{
-		"server":    "helper",
-		"tool":      "echo",
-		"arguments": map[string]any{"text": "hi"},
-	})
-	if result.IsError {
-		t.Fatalf("call_tool failed: %+v", result.Content)
-	}
-	if len(result.Content) != 1 {
-		t.Fatalf("call_tool returned %d content blocks, want 1", len(result.Content))
-	}
-	text, ok := result.Content[0].(*mcp.TextContent)
-	if !ok || text.Text != "echo:hi" {
-		t.Fatalf("call_tool content = %+v, want echo:hi", result.Content[0])
 	}
 }
