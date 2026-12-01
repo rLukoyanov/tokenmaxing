@@ -309,7 +309,7 @@ func TestCodeModeTokenTable(t *testing.T) {
 	t.Logf("%-8s %6s %12s %12s %12s %12s %10s",
 		"catalog", "calls", "defs direct", "defs code", "flow direct", "flow code", "flow save")
 
-	for _, scenario := range []tokenScenario{{1, 1}, {5, 8}, {10, 10}} {
+	for _, scenario := range []tokenScenario{{1, 1}, {2, 4}, {3, 4}, {5, 8}, {10, 10}} {
 		catalog := buildCatalog(scenario.servers, scenario.tools)
 		gw := New("test", registryFromCatalog(catalog), nil)
 		session := newTestClient(t, gw)

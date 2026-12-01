@@ -42,13 +42,23 @@ MCP server: Claude Desktop, Claude Code, opencode, MCP Inspector, and others.
 ## Why tokenmaxing
 
 Tool definitions are part of every request. A large catalog is expensive even
-when the model uses one tool:
+when the model uses one tool. These numbers come from the project's synthetic
+benchmark (see [Benchmarks](#benchmarks)); real catalogs vary with how verbose
+their descriptions and schemas are:
 
 | Catalog | Tool definitions |
 |---|--:|
 | 10 tools | ~1k tokens |
 | 40 tools | ~4.2k tokens |
 | 100 tools | ~10.5k tokens |
+
+The 10-tool row is interpolated between the measured 8-tool (843) and 12-tool
+(1,263) cases. The 40- and 100-tool rows are measured directly.
+
+Real servers can be much heavier. A separate benchmark with four real servers —
+filesystem, memory, everything, and GitHub — measured **75 tools and 56,312
+definition tokens**. Code mode replaced that with 666 tokens. See the
+[real-server benchmark](docs/real-benchmark.md).
 
 Multi-step tasks are worse. In a direct setup, every tool result is appended to
 the conversation and re-sent on the next turn. `tokenmaxing` attacks both costs:
@@ -460,24 +470,31 @@ name:
 { "servers": ["github"], "tools": ["search_repositories", "get_file_contents"] }
 ```
 
-The result is text such as:
+The result is compact TypeScript with inlined types:
 
 ```ts
+type R = { text: string; structuredContent?: unknown; isError?: boolean; content?: unknown[] };
 declare const servers: {
   filesystem: {
     /** Read a complete file as text */
-    read_text_file(
-      input: Tokenmaxing.FilesystemReadTextFileInput
-    ): Promise<Tokenmaxing.CallResult>;
+    read_text_file(input: { path: string }): Promise<R>;
   };
 };
+```
+
+By default `get_api` uses **brief docs**: the first ~120 characters of each tool
+description and a ~40-character hint per property. This keeps the response
+small. Pass `detail: "full"` when the upstream prose matters:
+
+```json
+{ "servers": ["github"], "tools": ["issue_read"], "detail": "full" }
 ```
 
 Non-identifier server or tool names are declared as quoted properties and are
 called with bracket notation: `servers["my-server"]["read-file"]({...})`.
 
-The output is capped at 256 KiB. Request only the servers you need, or filter
-with `tools`.
+The output is capped at 256 KiB. Request only the servers you need, filter with
+`tools`, and prefer the default brief docs.
 
 ### `execute`
 
@@ -792,20 +809,68 @@ intermediate results stay inside the script:
 
 | catalog | calls | defs direct | defs code | flow direct | flow code | flow saved |
 |---|--:|--:|--:|--:|--:|--:|
-| 1×1 | 1 | 84 | 627 | 298 | 3371 | −1031% |
-| 5×8 | 1 | 4203 | 627 | 8536 | 5563 | 35% |
-| 5×8 | 3 | 4203 | 627 | 17480 | 5619 | 68% |
-| 5×8 | 5 | 4203 | 627 | 26832 | 5675 | 79% |
-| 10×10 | 3 | 10511 | 627 | 42712 | 6233 | 85% |
-| 10×10 | 5 | 10511 | 627 | 64680 | 6291 | 90% |
+| 1×1 | 1 | 84 | 666 | 298 | 3355 | −1026% |
+| 5×8 | 1 | 4203 | 666 | 8536 | 4915 | 42% |
+| 5×8 | 3 | 4203 | 666 | 17480 | 4971 | 72% |
+| 5×8 | 5 | 4203 | 666 | 26832 | 5027 | 81% |
+| 10×10 | 3 | 10511 | 666 | 42712 | 5285 | 88% |
+| 10×10 | 5 | 10511 | 666 | 64680 | 5343 | 92% |
 
 Rules of thumb:
 
 - Tiny catalogs (1–3 tools) are cheaper without a proxy.
-- Code mode wins once a task chains a few calls: 68% savings for three calls on
-  a 40-tool catalog, 90% for five calls on a 100-tool catalog.
-- The fixed cost is small: three tool definitions (~627 tokens) and one
+- Code mode wins once a task chains a few calls: 72% savings for three calls on
+  a 40-tool catalog, 92% for five calls on a 100-tool catalog.
+- The fixed cost is small: three tool definitions (~666 tokens) and one
   `get_api` response per server. Ask for only the servers you need.
+
+### Real MCP servers
+
+`TestRealServerBenchmark` connects four real servers (filesystem, memory,
+everything, and GitHub) and measures definitions, flow tokens, latency, and
+correctness. Captured on 2026-12-01:
+
+| Metric | Direct | Code mode | Saved |
+|---|--:|--:|--:|
+| Definitions (75 tools) | 56,312 | 666 | 98.8% |
+| filesystem-read3 flow | 225,671 | 6,974 | 96.9% |
+| github-report3 flow | 621,847 | 14,331 | 97.7% |
+
+Median latency over three runs:
+
+| Task | Direct | Code mode |
+|---|--:|--:|
+| filesystem-read3 (3 reads vs 1 script) | 8 ms | 35 ms |
+| github-report3 (7 calls vs 1 script) | 3,312 ms | 1,558 ms |
+
+Code mode costs a few tens of milliseconds of Deno startup on tiny local tasks,
+and wins on network-bound chains because the script uses `Promise.all`.
+
+Catalog size is the least favourable axis when the schemas are compact.
+`TestSyntheticScalingBenchmark` generates single servers with 50, 70 and 150
+tools:
+
+| Tools | Defs direct | Defs code | `get_api` | Flow direct | Flow code | Saved |
+|---|--:|--:|--:|--:|--:|--:|
+| 50 | 7,482 | 666 | 3,824 | 30,123 | 15,111 | 49.8% |
+| 70 | 10,477 | 666 | 5,319 | 42,103 | 19,596 | 53.5% |
+| 150 | 22,423 | 666 | 11,297 | 89,887 | 37,530 | 58.2% |
+
+The default `get_api` uses brief docs: the first ~120 characters of each tool
+description and a ~40-character hint per property. `detail: "full"` copies the
+upstream prose at extra cost. Savings grow with catalog size and call count,
+and much more when the model needs one server out of several. Use `get_api`'s
+`tools` filter when the names are already known.
+
+See [docs/real-benchmark.md](docs/real-benchmark.md) for versions, method, and
+caveats, or run the benchmarks yourself:
+
+```bash
+TOKENMAXING_REAL_BENCH=1 \
+  go test ./internal/gateway -run TestRealServerBenchmark -v -timeout 10m
+TOKENMAXING_REAL_BENCH=1 \
+  go test ./internal/gateway -run TestSyntheticScalingBenchmark -v -timeout 5m
+```
 
 ## Limitations
 
@@ -838,6 +903,16 @@ go test ./internal/codemode -run TestRealDeno -v
 go test ./internal/gateway -run TestExecuteOverStdioAndDeno -v
 ```
 
+The real-server benchmark is opt-in because it downloads npm packages and may
+call the GitHub API:
+
+```bash
+TOKENMAXING_REAL_BENCH=1 \
+  go test ./internal/gateway -run TestRealServerBenchmark -v -timeout 10m
+TOKENMAXING_REAL_BENCH=1 \
+  go test ./internal/gateway -run TestSyntheticScalingBenchmark -v -timeout 5m
+```
+
 Layout:
 
 ```
@@ -847,6 +922,7 @@ internal/config/            config parsing, validation, path resolution
 internal/upstream/          MCP client connections (stdio, HTTP)
 internal/gateway/           server index, search_servers, get_api, execute
 internal/codemode/          JSON Schema → TypeScript, Deno sandbox and bridge
+docs/                       real-server benchmark report and methodology
 ```
 
 ## FAQ
