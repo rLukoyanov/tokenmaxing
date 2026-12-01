@@ -1,5 +1,4 @@
 {
-  "codeMode": "off",
   "denoPath": "deno",
   "mcpServers": {
     "filesystem": {

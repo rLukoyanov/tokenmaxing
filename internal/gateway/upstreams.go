@@ -65,7 +65,7 @@ func NewUpstreams(version string, servers map[string]config.Server) *Upstreams {
 	return u
 }
 
-// Registry exposes the tool index to the discovery tools.
+// Registry exposes the tool index to search_servers and get_api.
 func (u *Upstreams) Registry() *Registry {
 	return u.registry
 }

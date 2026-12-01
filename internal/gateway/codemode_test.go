@@ -16,51 +16,27 @@ import (
 	"github.com/rLukoyanov/tokenmaxing/internal/config"
 )
 
-func TestGatewayCodeModeToolMatrix(t *testing.T) {
-	tests := []struct {
-		name string
-		mode config.CodeMode
-		want []string
-	}{
-		{
-			name: "off",
-			mode: config.CodeModeOff,
-			want: []string{"call_tool", "get_tool_details", "search_servers", "search_tools"},
-		},
-		{
-			name: "only",
-			mode: config.CodeModeOnly,
-			want: []string{"execute", "get_api", "search_servers"},
-		},
-		{
-			name: "alongside",
-			mode: config.CodeModeAlongside,
-			want: []string{"call_tool", "execute", "get_api", "get_tool_details", "search_servers", "search_tools"},
-		},
+func TestGatewayAdvertisesCodeModeTools(t *testing.T) {
+	gw := New("test", fixtureRegistry(), nil)
+	session := newTestClient(t, gw)
+
+	var names []string
+	for tool, err := range session.Tools(context.Background(), nil) {
+		if err != nil {
+			t.Fatalf("Tools() error = %v", err)
+		}
+		names = append(names, tool.Name)
 	}
+	sort.Strings(names)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			gw := NewWithOptions("test", fixtureRegistry(), nil, Options{CodeMode: tt.mode})
-			session := newTestClient(t, gw)
-
-			var names []string
-			for tool, err := range session.Tools(context.Background(), nil) {
-				if err != nil {
-					t.Fatalf("Tools() error = %v", err)
-				}
-				names = append(names, tool.Name)
-			}
-			sort.Strings(names)
-			if strings.Join(names, ",") != strings.Join(tt.want, ",") {
-				t.Fatalf("advertised tools = %v, want %v", names, tt.want)
-			}
-		})
+	want := []string{"execute", "get_api", "search_servers"}
+	if strings.Join(names, ",") != strings.Join(want, ",") {
+		t.Fatalf("advertised tools = %v, want %v", names, want)
 	}
 }
 
 func TestGetAPIReturnsTypesAsText(t *testing.T) {
-	gw := NewWithOptions("test", fixtureRegistry(), nil, Options{CodeMode: config.CodeModeOnly})
+	gw := NewWithOptions("test", fixtureRegistry(), nil, Options{})
 	session := newTestClient(t, gw)
 
 	result := callTool(t, session, "get_api", map[string]any{"servers": []any{"filesystem"}})
@@ -78,7 +54,7 @@ func TestGetAPIReturnsTypesAsText(t *testing.T) {
 }
 
 func TestGetAPIFiltersTools(t *testing.T) {
-	gw := NewWithOptions("test", fixtureRegistry(), nil, Options{CodeMode: config.CodeModeOnly})
+	gw := NewWithOptions("test", fixtureRegistry(), nil, Options{})
 	session := newTestClient(t, gw)
 
 	text := toolResultText(t, callTool(t, session, "get_api", map[string]any{
@@ -94,7 +70,7 @@ func TestGetAPIFiltersTools(t *testing.T) {
 }
 
 func TestGetAPIUnknownServer(t *testing.T) {
-	gw := NewWithOptions("test", fixtureRegistry(), nil, Options{CodeMode: config.CodeModeOnly})
+	gw := NewWithOptions("test", fixtureRegistry(), nil, Options{})
 	session := newTestClient(t, gw)
 
 	text := toolResultText(t, callTool(t, session, "get_api", map[string]any{
@@ -112,7 +88,7 @@ func TestGetAPICapsOutput(t *testing.T) {
 		Name:        "huge",
 		Description: strings.Repeat("x", maxAPIBytes),
 	}})
-	gw := NewWithOptions("test", registry, nil, Options{CodeMode: config.CodeModeOnly})
+	gw := NewWithOptions("test", registry, nil, Options{})
 	session := newTestClient(t, gw)
 
 	result := callTool(t, session, "get_api", map[string]any{"servers": []any{"filesystem"}})
@@ -133,7 +109,7 @@ func TestGetAPIConnectsOnDemand(t *testing.T) {
 			registry.MarkConnected(name, []*mcp.Tool{{Name: "lazy_tool", Description: "Loaded on demand"}})
 		},
 	}
-	gw := NewWithOptions("test", registry, provider, Options{CodeMode: config.CodeModeOnly})
+	gw := NewWithOptions("test", registry, provider, Options{})
 	session := newTestClient(t, gw)
 
 	text := toolResultText(t, callTool(t, session, "get_api", map[string]any{
@@ -153,7 +129,6 @@ emit '{"type":"log","text":"hello from sandbox"}'
 emit '{"type":"done","ok":true}'
 `)
 	gw := NewWithOptions("test", fixtureRegistry(), &recordingProvider{caller: &recordingCaller{}}, Options{
-		CodeMode: config.CodeModeOnly,
 		DenoPath: path,
 	})
 	session := newTestClient(t, gw)
@@ -173,7 +148,6 @@ emit '{"type":"log","text":"partial"}'
 emit '{"type":"done","ok":false,"error":"boom"}'
 `)
 	gw := NewWithOptions("test", fixtureRegistry(), &recordingProvider{caller: &recordingCaller{}}, Options{
-		CodeMode: config.CodeModeOnly,
 		DenoPath: path,
 	})
 	session := newTestClient(t, gw)
@@ -191,7 +165,6 @@ emit '{"type":"done","ok":false,"error":"boom"}'
 func TestExecuteTimesOut(t *testing.T) {
 	path := fakeDeno(t, `exec sleep 5`)
 	gw := NewWithOptions("test", fixtureRegistry(), &recordingProvider{caller: &recordingCaller{}}, Options{
-		CodeMode: config.CodeModeOnly,
 		DenoPath: path,
 	})
 	session := newTestClient(t, gw)
@@ -211,7 +184,6 @@ func TestExecuteTimesOut(t *testing.T) {
 
 func TestExecuteRejectsForbiddenCode(t *testing.T) {
 	gw := NewWithOptions("test", fixtureRegistry(), &recordingProvider{caller: &recordingCaller{}}, Options{
-		CodeMode: config.CodeModeOnly,
 		DenoPath: fakeDeno(t, ""),
 	})
 	session := newTestClient(t, gw)
@@ -238,7 +210,6 @@ emit '{"type":"done","ok":true}'
 	caller := &recordingCaller{}
 	provider := &recordingProvider{caller: caller}
 	gw := NewWithOptions("test", fixtureRegistry(), provider, Options{
-		CodeMode: config.CodeModeOnly,
 		DenoPath: path,
 	})
 	session := newTestClient(t, gw)
@@ -279,7 +250,7 @@ func TestExecuteOverStdioAndDeno(t *testing.T) {
 		t.Fatalf("ConnectAuto() connected %d servers, want 1", got)
 	}
 
-	gw := NewWithOptions("test", upstreams.Registry(), upstreams, Options{CodeMode: config.CodeModeOnly})
+	gw := NewWithOptions("test", upstreams.Registry(), upstreams, Options{})
 	session := newTestClient(t, gw)
 
 	api := toolResultText(t, callTool(t, session, "get_api", map[string]any{

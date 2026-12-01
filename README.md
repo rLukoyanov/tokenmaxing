@@ -1,17 +1,21 @@
 # tokenmaxing
 
-**An MCP proxy that cuts the tokens your agent spends on tools.**
+**An MCP proxy that turns upstream tools into a TypeScript API and runs your
+agent's code in a sandbox.**
 
 `tokenmaxing` sits between your MCP client and your MCP servers. Instead of
 sending every upstream tool definition on every request — and re-sending every
-intermediate tool result on every turn — it exposes a small, stable interface:
+intermediate tool result on every turn — it exposes three tools:
 
-- **Discovery mode** hides the whole catalog behind four tools. The model
-  searches, reads a schema, then calls the tool.
-- **Code mode** converts upstream schemas into a TypeScript API and runs the
-  model's script in a disposable Deno sandbox. The model chains as many upstream
-  calls as it needs inside one script; intermediate results never enter its
-  context.
+- `search_servers` — find an upstream server.
+- `get_api` — read the TypeScript declarations for that server's tools.
+- `execute` — run async TypeScript in a disposable Deno sandbox.
+
+The script can call as many upstream tools as it needs. Intermediate results
+never enter the model's context; only what the script writes to `console` is
+returned. This follows Cloudflare's
+[Code Mode](https://blog.cloudflare.com/code-mode/) approach: models write code
+against typed APIs better than they emit one tool call per turn.
 
 It speaks MCP over stdio, so it works with any client that can launch a local
 MCP server: Claude Desktop, Claude Code, opencode, MCP Inspector, and others.
@@ -23,11 +27,9 @@ MCP server: Claude Desktop, Claude Code, opencode, MCP Inspector, and others.
 - [Requirements](#requirements)
 - [Install](#install)
 - [Quick start](#quick-start)
-- [Choose a mode](#choose-a-mode)
 - [Configuration](#configuration)
 - [Connect your client](#connect-your-client)
-- [Discovery mode reference](#discovery-mode-reference)
-- [Code mode guide](#code-mode-guide)
+- [Tools](#tools)
 - [Examples](#examples)
 - [CLI reference](#cli-reference)
 - [Troubleshooting](#troubleshooting)
@@ -51,13 +53,13 @@ when the model uses one tool:
 Multi-step tasks are worse. In a direct setup, every tool result is appended to
 the conversation and re-sent on the next turn. `tokenmaxing` attacks both costs:
 
-- **Fewer definitions**: the client sees 3–4 tools instead of the catalog
-  (6 in `alongside` mode).
-- **Fewer round trips**: in code mode, one `execute` call can run a whole chain.
-- **Smaller context**: intermediate results stay inside the proxy or sandbox.
+- **Three definitions**, not the catalog.
+- **One round trip for a whole chain**: a script loops, branches, and calls
+  tools in parallel without asking the model between steps.
+- **Smaller context**: intermediate results stay inside the sandbox.
 
-The trade-off is a fixed discovery/setup cost. On tiny catalogs the proxy costs
-more than direct tools; on large catalogs and chained tasks it saves a lot. See
+The trade-off is a fixed setup cost. On tiny catalogs a direct setup can be
+cheaper; on large catalogs and multi-call tasks the proxy wins clearly. See
 [Benchmarks](#benchmarks).
 
 ## How it works
@@ -69,41 +71,29 @@ MCP client (Claude Desktop, Claude Code, opencode, ...)
 ┌──────────────────────────────────────────────┐
 │ tokenmaxing                                  │
 │                                              │
-│  discovery mode:  search_servers             │
-│                   search_tools               │
-│                   get_tool_details           │
-│                   call_tool                  │
-│                                              │
-│  code mode:       search_servers             │
-│                   get_api  → TypeScript      │
-│                   execute  → Deno sandbox    │
-└──────────────────────────────────────────────┘
-        │  stdio (command) or HTTP (url)
-        ▼
-upstream MCP servers (filesystem, GitHub, databases, ...)
+│  search_servers → get_api → execute          │
+│                              │               │
+│                              ▼               │
+│                     Deno sandbox             │
+│                     (no network, no fs)      │
+└──────────────────────────────┬───────────────┘
+                               │  await servers[server][tool](args)
+                               ▼
+                 upstream MCP servers
+                 (stdio command or HTTP url)
 ```
 
-Code mode adds one more hop:
-
-```
-execute { code }
-   → Deno process (no network, no filesystem, no env)
-   → await servers["github"]["search_repositories"]({...})
-   → tokenmaxing bridge
-   → upstream MCP server
-```
-
-The sandbox can only reach the upstream servers the proxy connects it to. API
-tokens and headers stay in the proxy process.
+The sandbox can only reach the upstream servers the proxy exposes. API tokens
+and headers stay in the proxy process; the script sees only results.
 
 ## Requirements
 
 - **Go 1.25.8+** to build from source. This repository does not publish release
   binaries yet.
+- **Deno 2.x** — required. `tokenmaxing` runs every script in a Deno process.
 - **Node.js 24+ / npx** only if an upstream you configure is an npm package,
-  such as the filesystem server used in the quick start. The current
-  filesystem server declares `"node": ">=24"`.
-- **Deno 2.x** only for code mode. Discovery mode does not need Deno.
+  such as the filesystem server used in the quick start. The current filesystem
+  server declares `"node": ">=24"`.
 - macOS, Linux, or Windows. The test suite is exercised on macOS; stdio and
   Deno are cross-platform, but Windows users should prefer absolute paths and
   `npx.cmd`.
@@ -125,20 +115,35 @@ mv tokenmaxing "$HOME/.local/bin/"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Verify:
+Install Deno:
+
+```bash
+# macOS
+brew install deno
+
+# Linux / macOS
+curl -fsSL https://deno.land/install.sh | sh
+
+# Windows (PowerShell)
+irm https://deno.land/install.ps1 | iex
+```
+
+Verify both:
 
 ```bash
 tokenmaxing version
-tokenmaxing --help
+deno --version
 ```
 
-> Use **absolute paths** for the binary and the config file in client
+> Use **absolute paths** for the binary, the config file, and Deno in client
 > configurations. GUI-launched clients often have a minimal `PATH`.
 
-## Quick start
+> **Upgrading from an earlier version?** The discovery mode and the
+> `--code-mode` flag are gone; `serve` always runs code mode. Old configs still
+> load because unknown fields are ignored, but a command containing
+> `--code-mode` must drop that flag.
 
-This is the shortest path to a working setup. It uses the official filesystem
-MCP server as the upstream and discovery mode (no Deno required).
+## Quick start
 
 ### 1. Create a workspace and a proxy config
 
@@ -169,13 +174,13 @@ Replace `/absolute/path/to/tokenmaxing-demo` with the absolute path you created
 (for example `/Users/you/tokenmaxing-demo` or `/home/you/tokenmaxing-demo`).
 
 > `tokenmaxing.json` describes **upstream** servers. Your MCP client's config
-> will point at `tokenmaxing` itself — see the next step.
+> will point at `tokenmaxing` itself — see step 4.
 
 ### 2. Validate and smoke-test
 
 ```bash
 tokenmaxing config validate --config ./tokenmaxing.json
-# tokenmaxing.json: ok, 1 MCP server(s) configured, codeMode=off
+# tokenmaxing.json: ok, 1 MCP server(s) configured, deno=deno
 ```
 
 Start it manually once:
@@ -184,8 +189,9 @@ Start it manually once:
 tokenmaxing serve --config ./tokenmaxing.json -v
 ```
 
-You should see the upstream connect. The process speaks MCP on stdout; stop it
-with `Ctrl+C`. If it exits with `no upstream MCP servers could be connected`,
+You should see the upstream connect and `deno=...` in the ready line. The
+process speaks MCP on stdout; stop it with `Ctrl+C`. If it exits with
+`no upstream MCP servers could be connected` or `deno executable not found`,
 see [Troubleshooting](#troubleshooting).
 
 ### 3. Add it to your client
@@ -204,33 +210,14 @@ Claude Desktop, Claude Code, and opencode examples are in
 }
 ```
 
-Restart the client and try:
+### 4. Use it
+
+Restart the client and ask:
 
 > List the files in my demo directory and read `hello.txt`.
 
-The client should call `search_servers` → `search_tools` → `call_tool` rather
-than seeing the upstream filesystem tools directly.
-
-## Choose a mode
-
-| Mode | Client sees | Setup | Best for |
-|---|---|---|---|
-| `off` (default) | `search_servers`, `search_tools`, `get_tool_details`, `call_tool` | None | Trying it out; avoiding Deno; catalogs where you want explicit discovery |
-| `only` | `search_servers`, `get_api`, `execute` | Deno | Chained tasks; large catalogs; the full Code Mode experience |
-| `alongside` | all six tools above | Deno | Comparing both, or migrating gradually |
-
-Recommendations:
-
-- **Start with `off`.** It proves the proxy works with your client and
-  upstreams.
-- **Switch to `only`** when the model needs to chain calls or when the upstream
-  catalog is large. This is where the biggest savings are.
-- **Use `alongside`** if you want the discovery fallback while testing code
-  mode.
-
-**Upgrading from an earlier version?** Nothing changes by default: `codeMode`
-defaults to `off`, and the four discovery tools keep working. Enable `only`
-when Deno is installed and you want the code-mode workflow.
+The model should call `search_servers` → `get_api` → `execute`, and the answer
+should contain the file contents.
 
 ## Configuration
 
@@ -240,7 +227,6 @@ fields are ignored.
 
 ```json
 {
-  "codeMode": "off",
   "denoPath": "deno",
   "mcpServers": {
     "filesystem": {
@@ -264,8 +250,7 @@ fields are ignored.
 
 | Field | Default | Description |
 |---|---|---|
-| `codeMode` | `"off"` | `off`, `only`, or `alongside`. See [Choose a mode](#choose-a-mode). |
-| `denoPath` | `"deno"` | Deno executable used by code mode. Use an absolute path for GUI clients. |
+| `denoPath` | `"deno"` | Deno executable used by `execute`. Use an absolute path for GUI clients. |
 | `mcpServers` | `{}` | Map of upstream server name → connection settings. |
 
 ### Per-server fields
@@ -299,17 +284,16 @@ The file is looked up in this order:
 - `true` or omitted: connect at startup and index tools immediately.
 - `false`: do not connect at startup. The server still appears in
   `search_servers` with `connected: false`. It connects when the model names it
-  in `search_tools(server=...)`, `get_tool_details(server=...)`,
-  `call_tool`, `get_api`, or when a sandboxed call needs it.
+  in `get_api` or when a sandboxed call needs it.
 
 > **At least one upstream must connect at startup.** `serve` exits with
 > `no upstream MCP servers could be connected` when every `autoConnect` server
 > fails, or when all servers are `autoConnect: false`. Keep the server you use
 > most on `autoConnect: true`.
 
-> **In code mode, lazy servers are not in the `execute` manifest yet.** Call
-> `get_api` for the server first; that connects it. Then `execute` can call
-> `servers["name"][...]`.
+> **Lazy servers need `get_api` first.** A server with `autoConnect: false` is
+> not in the `execute` manifest until `get_api` connects it. After that,
+> `servers["name"][...]` works.
 
 ### Secrets
 
@@ -332,6 +316,7 @@ Config file:
 
 - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+- Linux: `~/.config/Claude/claude_desktop_config.json`
 
 ```json
 {
@@ -432,7 +417,7 @@ npx @modelcontextprotocol/inspector \
   /absolute/path/to/tokenmaxing serve --config /absolute/path/to/tokenmaxing.json
 ```
 
-Inspect the tool list, call `search_servers`, and check the responses.
+Inspect the tool list, call `search_servers`, `get_api`, and `execute`.
 
 ### Any other stdio client
 
@@ -440,9 +425,9 @@ Use the same command/args pair. If the client supports remote HTTP MCP servers,
 it still needs to launch this proxy locally; `tokenmaxing` itself is a stdio
 server.
 
-## Discovery mode reference
+## Tools
 
-Discovery mode is the default. The client sees four tools.
+The client sees three tools.
 
 ### `search_servers`
 
@@ -456,173 +441,86 @@ Returns compact summaries: `name`, `description`, `transport`, `autoConnect`,
 `connected`, `toolCount`, and `error` when a connection failed. An empty query
 lists all servers.
 
-### `search_tools`
+Start here when you do not know which server provides a capability. If you
+already know the server name, skip to `get_api`.
 
-Find tools across connected servers.
+### `get_api`
 
-```json
-{ "query": "read a file", "server": "filesystem", "limit": 5 }
-```
-
-Returns `server`, `name`, and `description`. Naming a disconnected server
-connects it first. Without `server`, only already connected servers are
-searched.
-
-### `get_tool_details`
-
-Read a tool's full input schema.
+Return TypeScript declarations for one or more upstream servers. This connects
+`autoConnect: false` servers on demand.
 
 ```json
-{ "tool": "read_text_file", "server": "filesystem" }
+{ "servers": ["filesystem"] }
 ```
 
-An exact, case-insensitive name match is preferred; otherwise substring matches
-are returned.
-
-### `call_tool`
-
-Invoke an upstream tool and relay the result unchanged.
+Omitting `servers` describes every connected server. `tools` filters by exact
+name:
 
 ```json
-{
-  "server": "filesystem",
-  "tool": "read_text_file",
-  "arguments": { "path": "/tmp/notes.txt" }
-}
+{ "servers": ["github"], "tools": ["search_repositories", "get_file_contents"] }
 ```
 
-The result includes a joined text block plus `structuredContent` when the
-upstream provides one, and `isError` when the upstream tool failed.
-
-### Typical flow
-
-```
-search_servers    → filesystem (connected, 10 tools)
-search_tools      → filesystem/read_text_file
-get_tool_details  → full inputSchema
-call_tool         → upstream result
-```
-
-Five model turns including the final answer. That is the cost discovery mode
-pays for a small, stable tool interface.
-
-## Code mode guide
-
-Code mode follows Cloudflare's
-[Code Mode](https://blog.cloudflare.com/code-mode/) idea: give the model a
-typed API and let it write code instead of emitting one tool call per turn.
-LLMs have seen far more TypeScript than tool-call syntax, and code can loop,
-branch, and parallelize without sending intermediate results back to the model.
-
-### 1. Install Deno
-
-```bash
-# macOS
-brew install deno
-
-# Linux / macOS
-curl -fsSL https://deno.land/install.sh | sh
-
-# Windows (PowerShell)
-irm https://deno.land/install.ps1 | iex
-```
-
-```bash
-deno --version
-```
-
-Deno is not bundled. `deno` must be on `PATH`, or set `denoPath` / `--deno`.
-
-### 2. Enable code mode
-
-```json
-{
-  "codeMode": "only",
-  "mcpServers": { "...": {} }
-}
-```
-
-Or override at startup:
-
-```bash
-tokenmaxing serve --config ./tokenmaxing.json --code-mode only
-tokenmaxing serve --config ./tokenmaxing.json --code-mode only \
-  --deno /opt/homebrew/bin/deno
-```
-
-`serve` fails fast with a clear error when code mode is enabled and Deno is
-missing.
-
-### 3. Use the two-step flow
-
-```
-search_servers  { "query": "github" }
-get_api         { "servers": ["github"] }
-execute         { "code": "..." }
-```
-
-`get_api` returns TypeScript declarations:
+The result is text such as:
 
 ```ts
 declare const servers: {
-  github: {
-    /** Search repositories */
-    search_repositories(
-      input: Tokenmaxing.GithubSearchRepositoriesInput
+  filesystem: {
+    /** Read a complete file as text */
+    read_text_file(
+      input: Tokenmaxing.FilesystemReadTextFileInput
     ): Promise<Tokenmaxing.CallResult>;
   };
 };
 ```
 
-Then `execute` runs a script:
+Non-identifier server or tool names are declared as quoted properties and are
+called with bracket notation: `servers["my-server"]["read-file"]({...})`.
+
+The output is capped at 256 KiB. Request only the servers you need, or filter
+with `tools`.
+
+### `execute`
+
+Run async TypeScript in a fresh Deno process:
 
 ```json
 {
-  "code": "const r = await servers.github.search_repositories({ query: \"mcp language:go\", perPage: 3 });\nconsole.log(r.text);",
+  "code": "const r = await servers.filesystem.read_text_file({ path: \"/tmp/notes.txt\" });\nconsole.log(r.text);",
   "timeoutMs": 30000
 }
 ```
 
-Or, with parallel calls and only a summary returned:
+- Tools return Promises; `Promise.all` works and calls run in parallel.
+- Results have the shape `{ text, structuredContent?, isError?, content? }`;
+  `text` joins all text blocks.
+- Only `console.log/info/warn/error/debug` output is returned. The value of
+  `return` and the final expression are not returned.
+- TypeScript type annotations are stripped by Deno. `import`, `export`,
+  `require`, `Deno.*`, `eval`, and `Function` are unavailable.
+- `timeoutMs` defaults to 30000 and is clamped to 120000. Each run has a
+  100-call limit.
+- The tool result is marked as an error when the script throws, the deadline
+  passes, or the sandbox cannot start.
 
-```ts
-const search = await servers.github.search_repositories({
-  query: "model context protocol language:go",
-  perPage: 5,
-  minimal_output: true,
-});
+### Typical flow
 
-const repos = JSON.parse(search.text).items.slice(0, 3);
-const rows = await Promise.all(
-  repos.map(async (repo: any) => {
-    const [owner, name] = repo.full_name.split("/");
-    const release = await servers.github.get_latest_release({ owner, repo: name });
-    return { repo: repo.full_name, stars: repo.stargazers_count, release: release.text };
-  }),
-);
+```
+search_servers   {"query": "github"}
+  → github (connected=false)
 
-console.log(JSON.stringify(rows, null, 2));
+get_api          {"servers": ["github"]}
+  → TypeScript declarations
+
+execute          {"code": "const r = await servers.github.search_repositories({query:\"mcp language:go\", perPage: 3});\nconsole.log(r.text);"}
+  → console output
 ```
 
-### What `execute` guarantees
+`get_api` and `execute` are deliberately separate: the model reads the exact
+signatures once, then writes a script that makes every call it needs.
 
-- **Fresh process per call.** No state leaks between executions.
-- **Promises.** `await` and `Promise.all` work; calls can run in parallel.
-- **Result shape.** Each call resolves to
-  `{ text, structuredContent?, isError?, content? }`; `text` joins all text
-  blocks.
-- **Console only.** `console.log/info/warn/error/debug` output is returned. The
-  value of `return` and the final expression are not returned.
-- **TypeScript.** Type annotations are stripped by Deno. `import`, `export`,
-  `require`, `Deno.*`, `eval`, and `Function` are unavailable.
-- **Limits.** 30 s default timeout (max 120 s), 100 upstream calls per run,
-  64 KiB captured output, 256 KiB `get_api` output.
-- **Errors as tool results.** A thrown script, timeout, oversized API, or
-  sandbox failure marks the tool result `isError` so the model can recover.
+### Sandbox guarantees
 
-### Security model
-
-Each run is a separate Deno process with **every permission denied**:
+Each `execute` call gets a new Deno process with **all permissions denied**:
 
 - no network
 - no filesystem reads or writes
@@ -673,8 +571,28 @@ cache.)
 Tool names include `read_text_file`, `read_multiple_files`, `write_file`,
 `list_directory`, `directory_tree`, `search_files`, and `get_file_info`.
 (`read_file` still exists as a deprecated alias.) Add `--read-only` to the npx
-arguments to hide the write tools. Use `get_api` (code mode) or `search_tools`
-(discovery mode) to see the exact set.
+arguments to hide the write tools.
+
+A script that reads several files and returns only a summary:
+
+```ts
+const list = await servers.filesystem.list_directory({
+  path: "/absolute/path/allowed/directory",
+});
+const names = JSON.parse(list.text)
+  .filter((entry: any) => entry.name.endsWith(".md"))
+  .map((entry: any) => entry.name);
+
+const docs = await Promise.all(
+  names.map((name: string) =>
+    servers.filesystem.read_text_file({
+      path: `/absolute/path/allowed/directory/${name}`,
+    }),
+  ),
+);
+
+console.log(`${names.length} files, ${docs.reduce((n, d) => n + d.text.length, 0)} chars`);
+```
 
 ### GitHub
 
@@ -751,7 +669,7 @@ Add the upstream:
 }
 ```
 
-`--read-only` prevents writes from a code-mode script. Remove it to allow
+`--read-only` prevents writes from a sandboxed script. Remove it to allow
 issues/PRs; choose toolsets with `--toolsets repos,issues,pull_requests`.
 The default toolset exposes around 27 tools.
 
@@ -796,7 +714,7 @@ Any streamable-HTTP MCP server works:
 ## CLI reference
 
 ```text
-tokenmaxing serve [--config PATH] [--code-mode off|only|alongside] [--deno PATH] [-v]
+tokenmaxing serve [--config PATH] [--deno PATH] [-v]
 tokenmaxing config validate [--config PATH]
 tokenmaxing version
 ```
@@ -805,16 +723,17 @@ tokenmaxing version
 |---|---|---|
 | `--config PATH` | global | Config file path. Falls back to `TOKENMAXING_CONFIG`, then the user config dir. |
 | `-v`, `--verbose` | global | Debug logging on stderr. |
-| `--code-mode MODE` | serve | Overrides `codeMode` from the config. |
 | `--deno PATH` | serve | Overrides `denoPath`. |
 
-`serve` exits non-zero when no upstream server can be connected at startup.
+`serve` exits non-zero when no upstream server can be connected at startup or
+when Deno cannot be found.
 
 Logs go to **stderr**; stdout is reserved for MCP. In client logs you will see
 lines such as:
 
 ```text
 level=INFO msg="connected upstream server" server=filesystem tools=10
+level=INFO msg="tokenmaxing gateway ready" config=/path/config.json configured=1 connected=1 deno=deno
 level=WARN msg="upstream server unavailable" server=github error="..."
 ```
 
@@ -823,17 +742,18 @@ level=WARN msg="upstream server unavailable" server=github error="..."
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `no upstream MCP servers could be connected` | Every `autoConnect` server failed, or all are `autoConnect: false` | Set at least one server to `autoConnect: true`; check its `command`/`url` and env; run the command manually |
-| Client does not list `tokenmaxing` | Relative paths, client not restarted, or client config is invalid | Use absolute paths for binary and config; restart the client; check `claude mcp list` or client logs |
+| `deno executable not found` | Deno is missing or not on `PATH` | `brew install deno`, or pass `--deno /absolute/path/to/deno` |
+| Client does not list `tokenmaxing` | Relative paths, client not restarted, or client config is invalid | Use absolute paths for binary, config, and Deno; restart the client; check `claude mcp list` / `opencode mcp list` |
 | `spawn npx ENOENT` in a GUI client | GUI apps often have a minimal `PATH` | Use an absolute path to `npx`/`node`, or use a server binary instead of npx |
-| First filesystem call is slow | `npx` downloading the package | Pre-run the server once, or install it globally |
-| `deno executable not found` | Code mode enabled without Deno | Install Deno or pass `--deno /absolute/path/to/deno` |
-| GitHub returns 401/403 | No token, expired token, or missing scopes | `gh auth login`, `gh auth status`; classic PAT needs `repo` (and `read:org` for org data; Docker users may also need `read:packages`) |
+| First filesystem call is slow | `npx` downloading the package | Pre-run the server once (see [Filesystem](#filesystem)) |
 | `npx` server fails with an engine error | The filesystem server requires Node 24+ | Upgrade Node, or use a server binary instead of npx |
+| GitHub returns 401/403 | No token, expired token, or missing scopes | `gh auth login`, `gh auth status`; classic PAT needs `repo` (and `read:org` for org data; Docker users may also need `read:packages`) |
 | `servers.github is undefined` in `execute` | Server is `autoConnect: false` and was never connected | Call `get_api` for that server before `execute` |
 | `get_api` says the API is too large | Too many servers/tools requested | Pass fewer `servers`, or filter with `tools` |
 | `execution timed out` | The script exceeded its deadline | Raise `timeoutMs` (max 120000), or fetch less data |
 | Script uses `fetch`/`Deno` and fails | Sandbox denies network and hides host APIs | Expected: call upstream tools through `servers[...]` |
 | Tools changed upstream but the model sees old ones | Tool lists are cached when a server connects | Restart `tokenmaxing` after changing an upstream's tools |
+| `unknown flag: --code-mode` | Upgrading from an older version | Remove `--code-mode`; code mode is always on |
 | Config not found | Wrong `--config` path or missing default file | Run `tokenmaxing config validate --config /absolute/path.json` |
 
 Enable `-v` when investigating; logs stay on stderr.
@@ -863,27 +783,12 @@ The repository includes token benchmarks using the `o200k_base` tokenizer and a
 synthetic catalog. Run them yourself:
 
 ```bash
-go test ./internal/gateway -run TestTokenSpendWithAndWithoutGateway -v
 go test ./internal/gateway -run TestCodeModeTokenTable -v
 ```
 
-Discovery mode (definitions and full flow):
-
-<details>
-<summary>Show discovery-mode table</summary>
-
-| catalog | defs direct | defs gateway | defs saved | flow direct | flow gateway | flow saved |
-|---|--:|--:|--:|--:|--:|--:|
-| 1×1 | 84 | 866 | −931% | 298 | 5243 | −1659% |
-| 1×4 | 423 | 866 | −105% | 976 | 5523 | −466% |
-| 2×4 | 843 | 866 | −3% | 1816 | 5703 | −214% |
-| 3×4 | 1263 | 866 | 31% | 2656 | 5839 | −120% |
-| 5×8 | 4203 | 866 | 79% | 8536 | 5800 | 32% |
-| 10×10 | 10511 | 866 | 92% | 21152 | 5855 | 72% |
-
-</details>
-
-Code mode (four model requests regardless of script length):
+The code-mode flow is four model requests regardless of how many upstream calls
+the script makes (`search_servers`, `get_api`, `execute`, answer), and
+intermediate results stay inside the script:
 
 | catalog | calls | defs direct | defs code | flow direct | flow code | flow saved |
 |---|--:|--:|--:|--:|--:|--:|
@@ -897,24 +802,17 @@ Code mode (four model requests regardless of script length):
 Rules of thumb:
 
 - Tiny catalogs (1–3 tools) are cheaper without a proxy.
-- Discovery mode starts winning on definitions around 12 tools and on full
-  flows around 40 tools.
-- Code mode's definitions are slightly cheaper than discovery's (627 vs 866
-  tokens), but its flow adds a `get_api` step, so single-call tasks can cost
-  more. It wins quickly when a task chains calls: 68% savings for three calls on
+- Code mode wins once a task chains a few calls: 68% savings for three calls on
   a 40-tool catalog, 90% for five calls on a 100-tool catalog.
-- `get_api` declarations are generated per request; ask for the servers you
-  need, not everything.
+- The fixed cost is small: three tool definitions (~627 tokens) and one
+  `get_api` response per server. Ask for only the servers you need.
 
 ## Limitations
 
 - **Tool lists are cached per connection.** Restart the proxy after an upstream
   changes its tools.
-- **Discovery results are relayed unchanged.** `call_tool` does not compress
-  upstream output; use code mode when intermediate results are large.
-- **No runtime enable/disable.** `autoConnect` and `codeMode` are startup
-  settings.
-- **Code mode needs Deno** and a restart to change modes.
+- **No direct tool calls.** Everything goes through `execute`; that is the point
+  of the proxy, but it means a script is required even for a single call.
 - **Lazy servers need `get_api` first** before `execute` can call them.
 - **Sandbox limits are time- and size-based.** There is no hard memory cap.
 - **Sandboxed code cannot import modules.** It reaches upstreams only through
@@ -947,7 +845,7 @@ main.go                     CLI entry point
 cmd/                        Cobra commands: serve, config, version
 internal/config/            config parsing, validation, path resolution
 internal/upstream/          MCP client connections (stdio, HTTP)
-internal/gateway/           tool index, discovery tools, lazy connections
+internal/gateway/           server index, search_servers, get_api, execute
 internal/codemode/          JSON Schema → TypeScript, Deno sandbox and bridge
 ```
 
@@ -958,27 +856,31 @@ Any client that can launch a local stdio MCP server can run it. The setup is
 the same command/args pair shown for Claude Desktop.
 
 **Do I need Deno?**
-Only for code mode. Discovery mode is pure Go and has no external runtime.
+Yes. Every `execute` call runs in a Deno process. There is no direct-call mode.
 
 **Does the sandbox see my API keys?**
 No. Keys stay in the proxy. The sandbox only sees results returned by upstream
 tools.
 
 **Can a script do damage?**
-It can call any connected upstream tool, exactly as the model could through
-`call_tool`. Use upstream read-only modes and lazy connections to limit scope.
+It can call any connected upstream tool, exactly as the model could with direct
+tool calling. Use upstream read-only modes and lazy connections to limit scope.
 Within the sandbox itself, network and filesystem access are denied.
 
 **Why does it exit at startup?**
-`serve` requires at least one upstream to connect. Keep one server on
-`autoConnect: true`, or check that its `command`/`url` works.
+`serve` requires at least one upstream to connect and a working Deno binary.
+Keep one server on `autoConnect: true`, and install Deno or pass `--deno`.
 
 **Can I use several upstream servers?**
-Yes. Add them all to `mcpServers`. Code mode's `get_api` lets the model request
-only the servers it needs.
+Yes. Add them all to `mcpServers`. `get_api` lets the model request only the
+servers it needs.
 
 **How do I update the tool catalog?**
 Restart the proxy. Tool lists are captured when a server connects.
+
+**Where did `call_tool` / `search_tools` go?**
+They were removed. `get_api` + `execute` replace them: the model reads typed
+declarations and writes code instead of calling tools one by one.
 
 ## Links
 

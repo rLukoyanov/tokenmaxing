@@ -1,4 +1,4 @@
-// Package gateway exposes tokenmaxing's discovery tools to MCP clients.
+// Package gateway exposes tokenmaxing's code-mode tools to MCP clients.
 package gateway
 
 import (
@@ -26,21 +26,6 @@ type ServerInfo struct {
 	Connected   bool             `json:"connected"`
 	ToolCount   int              `json:"toolCount"`
 	Error       string           `json:"error,omitempty"`
-}
-
-// ToolMatch is the compact description of a tool returned by search_tools.
-type ToolMatch struct {
-	Server      string `json:"server"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-}
-
-// ToolDetail is the full description of a tool returned by get_tool_details.
-type ToolDetail struct {
-	Server      string `json:"server"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	InputSchema any    `json:"inputSchema,omitempty"`
 }
 
 type serverEntry struct {
@@ -188,111 +173,6 @@ func (r *Registry) SearchServers(query string, limit int) []ServerInfo {
 		out[i] = match.info
 	}
 	return out
-}
-
-// SearchTools ranks tools across all connected servers. When server is
-// non-empty only that server is searched.
-func (r *Registry) SearchTools(query, server string, limit int) []ToolMatch {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	type scored struct {
-		match ToolMatch
-		score int
-	}
-
-	var matches []scored
-	for name, entry := range r.servers {
-		if server != "" && name != server {
-			continue
-		}
-		for _, tool := range entry.tools {
-			score := matchScore(query,
-				weightedText{tool.Name, 3},
-				weightedText{tool.Description, 2},
-				weightedText{entry.info.Name, 1},
-				weightedText{entry.info.Description, 1},
-			)
-			if query != "" && score == 0 {
-				continue
-			}
-			matches = append(matches, scored{
-				match: ToolMatch{
-					Server:      name,
-					Name:        tool.Name,
-					Description: tool.Description,
-				},
-				score: score,
-			})
-		}
-	}
-
-	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].score != matches[j].score {
-			return matches[i].score > matches[j].score
-		}
-		if matches[i].match.Server != matches[j].match.Server {
-			return matches[i].match.Server < matches[j].match.Server
-		}
-		return matches[i].match.Name < matches[j].match.Name
-	})
-
-	matches = trimToLimit(matches, limit)
-	out := make([]ToolMatch, len(matches))
-	for i, match := range matches {
-		out[i] = match.match
-	}
-	return out
-}
-
-// ToolDetails returns full tool descriptions. An exact, case-insensitive name
-// match is preferred; otherwise tools whose name contains name are returned.
-// When server is non-empty only that server is searched.
-func (r *Registry) ToolDetails(server, name string) []ToolDetail {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	var exact, partial []ToolDetail
-	for serverName, entry := range r.servers {
-		if server != "" && serverName != server {
-			continue
-		}
-		for _, tool := range entry.tools {
-			detail := ToolDetail{
-				Server:      serverName,
-				Name:        tool.Name,
-				Description: tool.Description,
-				InputSchema: tool.InputSchema,
-			}
-			switch {
-			case name != "" && strings.EqualFold(tool.Name, name):
-				exact = append(exact, detail)
-			case name != "" && strings.Contains(strings.ToLower(tool.Name), strings.ToLower(name)):
-				partial = append(partial, detail)
-			}
-		}
-	}
-
-	sort.Slice(exact, func(i, j int) bool {
-		if exact[i].Server != exact[j].Server {
-			return exact[i].Server < exact[j].Server
-		}
-		return exact[i].Name < exact[j].Name
-	})
-	if len(exact) > 0 {
-		return exact
-	}
-
-	sort.Slice(partial, func(i, j int) bool {
-		if partial[i].Server != partial[j].Server {
-			return partial[i].Server < partial[j].Server
-		}
-		return partial[i].Name < partial[j].Name
-	})
-	if partial == nil {
-		return []ToolDetail{}
-	}
-	return partial
 }
 
 func (r *Registry) ensure(name string) *serverEntry {
