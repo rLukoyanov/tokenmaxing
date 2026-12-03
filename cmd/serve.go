@@ -66,14 +66,16 @@ on demand.`,
 			return errors.New("no upstream MCP servers could be connected")
 		}
 
+		allowedHosts := cfg.NetworkAllowlist()
 		slog.Info("tokenmaxing gateway ready",
 			"config", path,
 			"configured", len(cfg.Servers),
 			"connected", connected,
 			"deno", denoPath,
+			"allowedHosts", allowedHosts,
 		)
 
-		opts := gateway.Options{DenoPath: denoPath}
+		opts := gateway.Options{DenoPath: denoPath, AllowedHosts: allowedHosts}
 		return gateway.NewWithOptions(version, upstreams.Registry(), upstreams, opts).Run(ctx, &mcp.StdioTransport{})
 	},
 }

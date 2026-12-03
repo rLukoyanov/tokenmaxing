@@ -85,7 +85,7 @@ MCP client (Claude Desktop, Claude Code, opencode, ...)
 │                              │               │
 │                              ▼               │
 │                     Deno sandbox             │
-│                     (no network, no fs)      │
+│      (network only to HTTP MCP hosts, no fs) │
 └──────────────────────────────┬───────────────┘
                                │  await servers[server][tool](args)
                                ▼
@@ -93,8 +93,11 @@ MCP client (Claude Desktop, Claude Code, opencode, ...)
                  (stdio command or HTTP url)
 ```
 
-The sandbox can only reach the upstream servers the proxy exposes. API tokens
-and headers stay in the proxy process; the script sees only results.
+The sandbox reaches MCP servers through the `servers` bridge, which is the only
+route for stdio upstreams and carries their credentials. If you configure HTTP
+upstreams, the sandbox also gets host-scoped network access to exactly those
+`host:port` pairs. API tokens and headers stay in the proxy process; the script
+sees only results.
 
 ## Requirements
 
@@ -537,25 +540,32 @@ signatures once, then writes a script that makes every call it needs.
 
 ### Sandbox guarantees
 
-Each `execute` call gets a new Deno process with **all permissions denied**.
-The runner passes explicit `--deny-net`, `--deny-read`, `--deny-write`,
-`--deny-env`, `--deny-run`, `--deny-sys`, and `--deny-ffi` flags, so the policy
-is visible in the process table and cannot be loosened by a future default:
+Each `execute` call gets a new Deno process with explicit denies for filesystem
+reads and writes, environment access, subprocesses, OS information, and FFI:
+`--deny-read`, `--deny-write`, `--deny-env`, `--deny-run`, `--deny-sys`,
+`--deny-ffi`.
 
-- **No sockets at all** — not to the public internet, not to localhost, and not
-  even to the upstream MCP servers. `fetch` to a local test server is blocked.
-- no filesystem reads or writes
-- no environment access
-- no subprocesses
-- no FFI
+Network access is **host-scoped**:
 
-The only exit is the `servers` bridge back to the proxy, which holds the
-upstream credentials and performs the actual MCP calls. In other words, the
-sandbox's network access is not "restricted to MCP servers" — it has no network
-stack; MCP is reachable only through the bridge. The `Deno` global is hidden,
-`eval`/`Function` are disabled, the wire protocol uses marker-prefixed JSON
-lines, and the script lives in a `0700` temporary directory that is removed
-after the run.
+- If the config contains HTTP upstreams, Deno receives
+  `--allow-net=host:port,...` derived from those URLs (the scheme's default port
+  is used when the URL omits it). Only those exact host/port pairs are
+  reachable; no wildcard, no other hosts.
+- If every upstream is stdio, the sandbox gets `--deny-net` and has no sockets
+  at all.
+- stdio upstreams are always reached through the `servers` bridge. HTTP
+  upstreams are reached through the bridge too; the allowlist exists for scripts
+  that need to talk to the same HTTP host directly.
+- The allowlist is host-level, not path-level: a script can `fetch` any path on
+  an allowed host. It does not receive the proxy's upstream headers, so direct
+  requests are unauthenticated unless the host is public.
+- `localhost` is allowed only when an HTTP upstream points at `localhost`; no
+  other local port is reachable.
+
+The `servers` bridge is the only route to stdio upstreams and the only route
+that carries upstream credentials. The `Deno` global is hidden, `eval`/`Function`
+are disabled, the wire protocol uses marker-prefixed JSON lines, and the script
+lives in a `0700` temporary directory that is removed after the run.
 
 Residual risks: CPU is bounded by the timeout, not memory; and the sandbox
 trusts the local `deno` binary (pin it with `denoPath`).
@@ -775,7 +785,7 @@ level=WARN msg="upstream server unavailable" server=github error="..."
 | `servers.github is undefined` in `execute` | Server is `autoConnect: false` and was never connected | Call `get_api` for that server before `execute` |
 | `get_api` says the API is too large | Too many servers/tools requested | Pass fewer `servers`, or filter with `tools` |
 | `execution timed out` | The script exceeded its deadline | Raise `timeoutMs` (max 120000), or fetch less data |
-| Script uses `fetch`/`Deno` and fails | Sandbox denies network and hides host APIs | Expected: call upstream tools through `servers[...]` |
+| Script uses `fetch`/`Deno` and fails | Only configured HTTP MCP hosts are reachable; `Deno` is hidden | Expected: call tools through `servers[...]`; `fetch` is limited to HTTP upstream hosts |
 | Tools changed upstream but the model sees old ones | Tool lists are cached when a server connects | Restart `tokenmaxing` after changing an upstream's tools |
 | `unknown flag: --code-mode` | Upgrading from an older version | Remove `--code-mode`; code mode is always on |
 | Config not found | Wrong `--config` path or missing default file | Run `tokenmaxing config validate --config /absolute/path.json` |
@@ -787,9 +797,11 @@ Enable `-v` when investigating; logs stay on stderr.
 - **Credentials stay in the proxy.** Upstream headers and env values are used
   by `tokenmaxing`, not by the sandboxed script. Code mode only sees call
   results.
-- **The sandbox has no host access.** No network sockets, filesystem, env,
-  subprocesses, or FFI; upstream MCP servers are reachable only through the
-  `servers` bridge. `Deno`, `eval`, and `Function` are hidden/disabled.
+- **The sandbox has no host access.** No filesystem, env, subprocesses, or FFI.
+  Network access is limited to the `host:port` pairs of configured HTTP MCP
+  servers; stdio-only setups have no sockets. Stdio upstreams are reachable only
+  through the `servers` bridge. `Deno`, `eval`, and `Function` are
+  hidden/disabled.
 - **`execute` inherits upstream authority.** A script can call any connected
   upstream tool, including destructive ones. Use read-only modes where the
   upstream supports them (for example GitHub's `--read-only`), and prefer

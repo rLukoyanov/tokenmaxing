@@ -252,7 +252,7 @@ func TestRunnerReportsMissingDeno(t *testing.T) {
 }
 
 func TestSandboxArgsDenyAllPermissions(t *testing.T) {
-	args := sandboxArgs("main.ts")
+	args := sandboxArgs("main.ts", nil)
 	for _, want := range []string{
 		"--deny-net",
 		"--deny-read",
@@ -278,6 +278,22 @@ func TestSandboxArgsDenyAllPermissions(t *testing.T) {
 	} {
 		if slices.Contains(args, forbidden) {
 			t.Fatalf("sandboxArgs() contains %q: %v", forbidden, args)
+		}
+	}
+}
+
+func TestSandboxArgsAllowsConfiguredHosts(t *testing.T) {
+	args := sandboxArgs("main.ts", []string{"api.example.com:443", "localhost:3001", "api.example.com:443"})
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--allow-net=api.example.com:443,localhost:3001") {
+		t.Fatalf("sandboxArgs() missing scoped allow-net: %v", args)
+	}
+	if slices.Contains(args, "--deny-net") {
+		t.Fatalf("sandboxArgs() has --deny-net with an allowlist: %v", args)
+	}
+	for _, forbidden := range []string{"--allow-net", "-A", "--allow-all"} {
+		if slices.Contains(args, forbidden) {
+			t.Fatalf("sandboxArgs() contains unrestricted %q: %v", forbidden, args)
 		}
 	}
 }
@@ -442,6 +458,53 @@ try {
 	}
 	if hit.Load() {
 		t.Fatal("sandbox reached a local HTTP server")
+	}
+}
+
+func TestRealDenoAllowsConfiguredHostOnly(t *testing.T) {
+	var allowedHit, deniedHit atomic.Bool
+	allowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		allowedHit.Store(true)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer allowed.Close()
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		deniedHit.Store(true)
+		_, _ = w.Write([]byte("should not be reached"))
+	}))
+	defer denied.Close()
+
+	allowedHost := strings.TrimPrefix(allowed.URL, "http://")
+	code := fmt.Sprintf(`
+try {
+  const response = await fetch(%q);
+  console.log("allowed:" + await response.text());
+} catch {
+  console.log("allowed-blocked");
+}
+try {
+  await fetch(%q);
+  console.log("denied-allowed");
+} catch {
+  console.log("denied-blocked");
+}`, allowed.URL, denied.URL)
+
+	runner := &Runner{DenoPath: realDeno(t), AllowedHosts: []string{allowedHost}}
+	output, err := runner.Run(context.Background(), code, map[string][]string{}, nil)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if output.Error != "" {
+		t.Fatalf("Run() script error = %s", output.Error)
+	}
+	if output.Text != "allowed:ok\ndenied-blocked" {
+		t.Fatalf("Run() text = %q, want only the configured host reachable", output.Text)
+	}
+	if !allowedHit.Load() {
+		t.Fatal("the configured host was not reached")
+	}
+	if deniedHit.Load() {
+		t.Fatal("the sandbox reached a host outside the allowlist")
 	}
 }
 

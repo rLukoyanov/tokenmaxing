@@ -245,6 +245,26 @@ func TestExecuteRejectsForbiddenCode(t *testing.T) {
 	}
 }
 
+func TestExecutePassesAllowedHosts(t *testing.T) {
+	path := fakeDeno(t, `
+case "$*" in
+  *--allow-net=api.example.com:443*) emit '{"type":"log","text":"allowlist-ok"}' ;;
+  *) emit '{"type":"log","text":"allowlist-missing"}' ;;
+esac
+emit '{"type":"done","ok":true}'
+`)
+	gw := NewWithOptions("test", fixtureRegistry(), &recordingProvider{caller: &recordingCaller{}}, Options{
+		DenoPath:     path,
+		AllowedHosts: []string{"api.example.com:443"},
+	})
+	session := newTestClient(t, gw)
+
+	result := callTool(t, session, "execute", map[string]any{"code": "console.log('x')"})
+	if got := toolResultText(t, result); got != "allowlist-ok" {
+		t.Fatalf("execute text = %q, want the configured allowlist passed to Deno", got)
+	}
+}
+
 func TestExecuteBridgesUpstreamCalls(t *testing.T) {
 	path := fakeDeno(t, `
 emit '{"type":"call","id":1,"server":"filesystem","tool":"read_file","arguments":{"path":"/tmp/a"}}'
