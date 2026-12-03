@@ -537,18 +537,25 @@ signatures once, then writes a script that makes every call it needs.
 
 ### Sandbox guarantees
 
-Each `execute` call gets a new Deno process with **all permissions denied**:
+Each `execute` call gets a new Deno process with **all permissions denied**.
+The runner passes explicit `--deny-net`, `--deny-read`, `--deny-write`,
+`--deny-env`, `--deny-run`, `--deny-sys`, and `--deny-ffi` flags, so the policy
+is visible in the process table and cannot be loosened by a future default:
 
-- no network
+- **No sockets at all** — not to the public internet, not to localhost, and not
+  even to the upstream MCP servers. `fetch` to a local test server is blocked.
 - no filesystem reads or writes
 - no environment access
 - no subprocesses
 - no FFI
 
 The only exit is the `servers` bridge back to the proxy, which holds the
-upstream credentials. The `Deno` global is hidden, `eval`/`Function` are
-disabled, the wire protocol uses marker-prefixed JSON lines, and the script
-lives in a `0700` temporary directory that is removed after the run.
+upstream credentials and performs the actual MCP calls. In other words, the
+sandbox's network access is not "restricted to MCP servers" — it has no network
+stack; MCP is reachable only through the bridge. The `Deno` global is hidden,
+`eval`/`Function` are disabled, the wire protocol uses marker-prefixed JSON
+lines, and the script lives in a `0700` temporary directory that is removed
+after the run.
 
 Residual risks: CPU is bounded by the timeout, not memory; and the sandbox
 trusts the local `deno` binary (pin it with `denoPath`).
@@ -780,8 +787,9 @@ Enable `-v` when investigating; logs stay on stderr.
 - **Credentials stay in the proxy.** Upstream headers and env values are used
   by `tokenmaxing`, not by the sandboxed script. Code mode only sees call
   results.
-- **The sandbox has no host access.** No network, filesystem, env, subprocesses,
-  or FFI. `Deno`, `eval`, and `Function` are hidden/disabled.
+- **The sandbox has no host access.** No network sockets, filesystem, env,
+  subprocesses, or FFI; upstream MCP servers are reachable only through the
+  `servers` bridge. `Deno`, `eval`, and `Function` are hidden/disabled.
 - **`execute` inherits upstream authority.** A script can call any connected
   upstream tool, including destructive ones. Use read-only modes where the
   upstream supports them (for example GitHub's `--read-only`), and prefer

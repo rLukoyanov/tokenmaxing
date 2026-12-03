@@ -130,16 +130,7 @@ func (r *Runner) Run(ctx context.Context, code string, tools map[string][]string
 		defer cancel()
 	}
 
-	cmd := exec.CommandContext(runCtx, deno,
-		"run",
-		"--no-prompt",
-		"--no-config",
-		"--no-lock",
-		"--no-npm",
-		"--cached-only",
-		"--quiet",
-		mainPath,
-	)
+	cmd := exec.CommandContext(runCtx, deno, sandboxArgs(mainPath)...)
 	cmd.Dir = dir
 	cmd.Env = sandboxEnv(dir)
 	cmd.WaitDelay = 2 * time.Second
@@ -312,6 +303,34 @@ func (r *Runner) maxCode() int {
 		return defaultMaxCodeBytes
 	}
 	return r.MaxCodeBytes
+}
+
+// sandboxArgs runs the script with every capability explicitly denied. The
+// deny flags are redundant with Deno's default-deny model on purpose: they make
+// the sandbox policy visible in the process table and protect against a future
+// change that accidentally adds an allow flag.
+//
+// The sandbox has no sockets at all — not even to the upstream MCP servers.
+// Upstream calls go through the stdio bridge in bootstrap.ts, which is the only
+// channel the proxy services.
+func sandboxArgs(mainPath string) []string {
+	return []string{
+		"run",
+		"--no-prompt",
+		"--no-config",
+		"--no-lock",
+		"--no-npm",
+		"--cached-only",
+		"--deny-net",
+		"--deny-read",
+		"--deny-write",
+		"--deny-env",
+		"--deny-run",
+		"--deny-sys",
+		"--deny-ffi",
+		"--quiet",
+		mainPath,
+	}
 }
 
 // sandboxEnv gives Deno a minimal environment: no upstream secrets, an

@@ -11,7 +11,8 @@ import (
 
 const instructions = "Upstream tools are exposed as a TypeScript API. Use search_servers to find a server, " +
 	"get_api to read the TypeScript declarations for its tools, and execute to run async TypeScript that calls " +
-	"servers[server][tool](args). Sandboxed code has no network or filesystem access; only console output is returned. " +
+	"servers[server][tool](args). Sandboxed code has no network sockets and no filesystem access; " +
+	"upstreams are reachable only through that bridge. Only console output is returned. " +
 	"Servers with autoConnect disabled are connected when you request their API."
 
 // Options configures the code-mode gateway.

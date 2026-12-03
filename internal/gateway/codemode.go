@@ -35,6 +35,7 @@ func (g *Gateway) registerCodeTools() {
 	mcp.AddTool(g.server, &mcp.Tool{
 		Name: "execute",
 		Description: "Run async TypeScript in a Deno sandbox with no network or filesystem access. " +
+			"The sandbox has no sockets at all, not even to upstream hosts; call tools only through servers[...]. " +
 			"Upstream tools are available as await servers[server][tool](args); use get_api for exact signatures. " +
 			"Only output written with console.log/error is returned. Use Promise.all for parallel calls. " +
 			"timeoutMs is optional (default 30000, max 120000).",
