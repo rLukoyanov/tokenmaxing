@@ -13,68 +13,62 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// Docs controls how much of the upstream prose is copied into the generated
+// API. A negative ToolLimit or PropertyLimit means "do not truncate"; zero
+// means "omit this kind of description".
+type Docs struct {
+	ToolLimit     int
+	PropertyLimit int
+}
+
+// DefaultDocs keeps enough context to pick tools and arguments without copying
+// entire upstream manuals into the context. It keeps the first ~120 characters
+// of each tool description and a ~40-character hint per property. Callers can
+// request the full prose explicitly.
+var DefaultDocs = Docs{ToolLimit: 120, PropertyLimit: 40}
+
 // ServerAPI is the part of an upstream server needed to describe its API.
 type ServerAPI struct {
 	Description string
 	Tools       []*mcp.Tool
 }
 
-// GenerateTypeScript renders TypeScript declarations for the given servers.
-// The output declares a global `servers` object whose properties are the
-// upstream tools. Server and tool names are emitted as quoted keys, so names
-// that are not valid identifiers remain callable with bracket notation.
+// GenerateTypeScript renders a compact TypeScript declaration with DefaultDocs.
 func GenerateTypeScript(servers map[string]ServerAPI) string {
+	return GenerateTypeScriptWithDocs(servers, DefaultDocs)
+}
+
+// GenerateTypeScriptWithDocs renders a compact TypeScript declaration. Types
+// are inlined instead of declared as named interfaces: the model only needs to
+// read the API, and every named interface adds boilerplate tokens to the
+// context.
+func GenerateTypeScriptWithDocs(servers map[string]ServerAPI, docs Docs) string {
 	names := make([]string, 0, len(servers))
 	for name := range servers {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 
-	g := &tsGenerator{usedNames: make(map[string]int)}
-	var serverBodies []string
-	for _, name := range names {
-		serverBodies = append(serverBodies, g.serverBody(name, servers[name]))
-	}
-
 	var b strings.Builder
-	b.WriteString("// tokenmaxing generated API. Call upstream tools as:\n")
-	b.WriteString("//   const result = await servers[\"filesystem\"][\"read_file\"]({ \"path\": \"/tmp/a\" });\n")
-	b.WriteString("// Each result is { text, structuredContent?, isError?, content? }.\n")
-	b.WriteString("// Code runs in a Deno sandbox with no network or filesystem access.\n\n")
-
-	b.WriteString("declare namespace Tokenmaxing {\n")
-	b.WriteString("  interface CallResult {\n")
-	b.WriteString("    text: string;\n")
-	b.WriteString("    structuredContent?: unknown;\n")
-	b.WriteString("    isError?: boolean;\n")
-	b.WriteString("    content?: unknown[];\n")
-	b.WriteString("  }\n")
-	for _, named := range g.named {
-		b.WriteString(named)
-	}
-	b.WriteString("}\n\n")
-
+	b.WriteString("// tokenmaxing API. Call: await servers[\"filesystem\"][\"read_text_file\"]({ path: \"/tmp/a\" })\n")
+	b.WriteString("// Every tool returns Promise<R>.\n")
+	b.WriteString("type R = { text: string; structuredContent?: unknown; isError?: boolean; content?: unknown[] };\n")
 	b.WriteString("declare const servers: {\n")
-	for i, body := range serverBodies {
+
+	for i, name := range names {
 		if i > 0 {
 			b.WriteString("\n")
 		}
-		b.WriteString(body)
+		b.WriteString(serverBody(name, servers[name], docs))
 	}
 	b.WriteString("};\n")
 	return b.String()
 }
 
-type tsGenerator struct {
-	named     []string
-	usedNames map[string]int
-}
-
-// serverBody renders one property of the global `servers` object.
-func (g *tsGenerator) serverBody(name string, api ServerAPI) string {
+func serverBody(name string, api ServerAPI, docs Docs) string {
 	var b strings.Builder
-	if doc := docComment(api.Description, "  "); doc != "" {
-		b.WriteString(doc)
+	if doc := inlineDoc(api.Description, -1); doc != "" {
+		b.WriteString("  " + doc + "\n")
 	}
 	fmt.Fprintf(&b, "  %s: {\n", tsKey(name))
 
@@ -83,98 +77,70 @@ func (g *tsGenerator) serverBody(name string, api ServerAPI) string {
 	sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
 
 	for _, tool := range tools {
-		signature := g.toolSignature(name, tool)
-		if signature == "" {
-			continue
+		if doc := inlineDoc(tool.Description, docs.ToolLimit); doc != "" {
+			b.WriteString("    " + doc + "\n")
 		}
-		b.WriteString(signature)
+		fmt.Fprintf(&b, "    %s(%s): Promise<R>;\n", tsKey(tool.Name), parameter(tool, docs))
 	}
 	b.WriteString("  };\n")
 	return b.String()
 }
 
-// toolSignature renders one method of a server object and, when the input
-// schema is an object, appends its named interface to g.named.
-func (g *tsGenerator) toolSignature(server string, tool *mcp.Tool) string {
-	var b strings.Builder
-	if doc := docComment(tool.Description, "    "); doc != "" {
-		b.WriteString(doc)
-	}
-
-	param := "input?: Record<string, unknown>"
-	if iface := g.inputInterface(server, tool); iface != "" {
-		param = "input: Tokenmaxing." + iface
-	} else if schema := normalizeSchema(tool.InputSchema); schema != nil {
-		if typ := g.schemaType(schema); typ != "unknown" {
-			param = "input: " + typ
-		}
-	}
-	fmt.Fprintf(&b, "    %s(%s): Promise<Tokenmaxing.CallResult>;\n", tsKey(tool.Name), param)
-	return b.String()
-}
-
-// inputInterface names and records the top-level input type of a tool. It
-// returns "" when the schema is absent or not an object.
-func (g *tsGenerator) inputInterface(server string, tool *mcp.Tool) string {
+func parameter(tool *mcp.Tool, docs Docs) string {
 	schema := normalizeSchema(tool.InputSchema)
-	obj, ok := schemaObject(schema)
-	if !ok {
-		return ""
+	if schema == nil {
+		return "input?: Record<string, unknown>"
 	}
-	body := g.interfaceBody(obj)
-	if body == "" {
-		return ""
+	if obj, ok := schemaObject(schema); ok {
+		return "input: " + objectType(obj, docs)
 	}
-
-	name := g.uniqueName(pascal(server) + pascal(tool.Name) + "Input")
-	var b strings.Builder
-	fmt.Fprintf(&b, "  interface %s {\n", name)
-	b.WriteString(body)
-	b.WriteString("  }\n")
-	g.named = append(g.named, b.String())
-	return name
+	if typ := schemaType(schema, docs); typ != "unknown" {
+		return "input: " + typ
+	}
+	return "input?: Record<string, unknown>"
 }
 
-// interfaceBody renders object properties for a named interface.
-func (g *tsGenerator) interfaceBody(obj map[string]any) string {
-	required := requiredSet(obj)
-	props := propertyMap(obj)
+// objectType renders an object schema on one line, with compact docs.
+func objectType(m map[string]any, docs Docs) string {
+	props := propertyMap(m)
 	if len(props) == 0 {
-		if addl := additionalProperties(obj); addl != "" {
-			return "    [key: string]: " + addl + ";\n"
+		if addl := additionalProperties(m, docs); addl != "" {
+			return "{ [key: string]: " + addl + " }"
 		}
-		return "    [key: string]: unknown;\n"
+		return "{ [key: string]: unknown }"
 	}
 
+	required := requiredSet(m)
 	keys := make([]string, 0, len(props))
 	for key := range props {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 
-	var b strings.Builder
+	parts := make([]string, 0, len(keys)+1)
 	for _, key := range keys {
 		prop, ok := mapValue(props[key])
 		if !ok {
 			continue
 		}
-		if doc := docComment(stringField(prop, "description"), "    "); doc != "" {
-			b.WriteString(doc)
+		doc := inlineDoc(stringField(prop, "description"), docs.PropertyLimit)
+		if doc != "" {
+			doc += " "
 		}
 		optional := "?"
 		if required[key] {
 			optional = ""
 		}
-		fmt.Fprintf(&b, "    %s%s: %s;\n", tsKey(key), optional, g.schemaType(prop))
+		parts = append(parts, doc+tsKey(key)+optional+": "+schemaType(prop, docs))
 	}
-	if addl := additionalProperties(obj); addl != "" {
-		fmt.Fprintf(&b, "    [key: string]: %s;\n", addl)
+	if addl := additionalProperties(m, docs); addl != "" {
+		parts = append(parts, "[key: string]: "+addl)
 	}
-	return b.String()
+	return "{ " + strings.Join(parts, "; ") + " }"
 }
 
 // schemaType renders a JSON Schema value as a TypeScript type.
-func (g *tsGenerator) schemaType(schema any) string {
+func schemaType(schema any, docs Docs) string {
 	schema = normalizeSchema(schema)
 	if schema == nil {
 		return "unknown"
@@ -204,28 +170,28 @@ func (g *tsGenerator) schemaType(schema any) string {
 		}
 		return strings.Join(parts, " | ")
 	}
-	if anyOf := unionMembers(m["anyOf"]); len(anyOf) > 0 {
+	if anyOf := unionMembers(m["anyOf"], docs); len(anyOf) > 0 {
 		return strings.Join(anyOf, " | ")
 	}
-	if oneOf := unionMembers(m["oneOf"]); len(oneOf) > 0 {
+	if oneOf := unionMembers(m["oneOf"], docs); len(oneOf) > 0 {
 		return strings.Join(oneOf, " | ")
 	}
 	if allOf, ok := sliceValue(m["allOf"]); ok && len(allOf) > 0 {
 		parts := make([]string, 0, len(allOf))
 		for _, member := range allOf {
-			parts = append(parts, g.schemaType(member))
+			parts = append(parts, schemaType(member, docs))
 		}
 		return strings.Join(parts, " & ")
 	}
 
 	switch value := m["type"].(type) {
 	case string:
-		return g.typed(m, value)
+		return typedType(m, value, docs)
 	case []any:
 		parts := make([]string, 0, len(value))
 		for _, item := range value {
 			if name, ok := item.(string); ok {
-				parts = append(parts, g.typed(m, name))
+				parts = append(parts, typedType(m, name, docs))
 			}
 		}
 		if len(parts) == 0 {
@@ -235,12 +201,12 @@ func (g *tsGenerator) schemaType(schema any) string {
 	}
 
 	if _, ok := m["properties"]; ok {
-		return inlineObject(m)
+		return objectType(m, docs)
 	}
 	return "unknown"
 }
 
-func (g *tsGenerator) typed(m map[string]any, kind string) string {
+func typedType(m map[string]any, kind string, docs Docs) string {
 	switch kind {
 	case "string":
 		return "string"
@@ -255,74 +221,20 @@ func (g *tsGenerator) typed(m map[string]any, kind string) string {
 		if itemList, ok := sliceValue(items); ok {
 			parts := make([]string, 0, len(itemList))
 			for _, item := range itemList {
-				parts = append(parts, g.schemaType(item))
+				parts = append(parts, schemaType(item, docs))
 			}
 			return "[" + strings.Join(parts, ", ") + "]"
 		}
-		inner := g.schemaType(items)
+		inner := schemaType(items, docs)
 		if strings.Contains(inner, " | ") || strings.Contains(inner, " & ") {
 			inner = "(" + inner + ")"
 		}
 		return inner + "[]"
 	case "object":
-		return inlineObject(m)
+		return objectType(m, docs)
 	default:
 		return "unknown"
 	}
-}
-
-// inlineObject renders a compact object type for nested values.
-func inlineObject(m map[string]any) string {
-	props := propertyMap(m)
-	if len(props) == 0 {
-		if addl := additionalProperties(m); addl != "" {
-			return "{ [key: string]: " + addl + " }"
-		}
-		return "{ [key: string]: unknown }"
-	}
-
-	required := requiredSet(m)
-	keys := make([]string, 0, len(props))
-	for key := range props {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	parts := make([]string, 0, len(keys))
-	for _, key := range keys {
-		prop, ok := mapValue(props[key])
-		if !ok {
-			continue
-		}
-		optional := "?"
-		if required[key] {
-			optional = ""
-		}
-		parts = append(parts, tsKey(key)+optional+": "+simpleSchemaType(prop))
-	}
-	if addl := additionalProperties(m); addl != "" {
-		parts = append(parts, "[key: string]: "+addl)
-	}
-	return "{ " + strings.Join(parts, "; ") + " }"
-}
-
-// simpleSchemaType is schemaType without generator state; nested unions and
-// arrays are rendered with the same rules but no named interfaces.
-func simpleSchemaType(schema any) string {
-	g := &tsGenerator{usedNames: map[string]int{}}
-	return g.schemaType(schema)
-}
-
-func (g *tsGenerator) uniqueName(base string) string {
-	if base == "" {
-		base = "ToolInput"
-	}
-	count := g.usedNames[base]
-	g.usedNames[base] = count + 1
-	if count == 0 {
-		return base
-	}
-	return base + strconv.Itoa(count+1)
 }
 
 func schemaObject(schema any) (map[string]any, bool) {
@@ -388,27 +300,26 @@ func requiredSet(m map[string]any) map[string]bool {
 	return required
 }
 
-func additionalProperties(m map[string]any) string {
+func additionalProperties(m map[string]any, docs Docs) string {
 	switch value := m["additionalProperties"].(type) {
 	case bool:
 		if value {
 			return "unknown"
 		}
 	case map[string]any:
-		g := &tsGenerator{usedNames: map[string]int{}}
-		return g.schemaType(value)
+		return schemaType(value, docs)
 	}
 	return ""
 }
 
-func unionMembers(value any) []string {
+func unionMembers(value any, docs Docs) []string {
 	values, ok := sliceValue(value)
 	if !ok {
 		return nil
 	}
 	parts := make([]string, 0, len(values))
 	for _, member := range values {
-		parts = append(parts, simpleSchemaType(member))
+		parts = append(parts, schemaType(member, docs))
 	}
 	return parts
 }
@@ -454,45 +365,32 @@ func isIdentifier(s string) bool {
 	return true
 }
 
-// pascal converts an arbitrary server or tool name to PascalCase.
-func pascal(s string) string {
-	var b strings.Builder
-	upper := true
-	for _, r := range s {
-		switch {
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			if upper {
-				b.WriteRune(unicode.ToUpper(r))
-				upper = false
-			} else {
-				b.WriteRune(r)
-			}
-		default:
-			upper = true
-		}
-	}
-	out := b.String()
-	if out == "" {
-		return "Tool"
-	}
-	if unicode.IsDigit(rune(out[0])) {
-		out = "T" + out
-	}
-	return out
-}
-
-// docComment renders a JSDoc block at the given indentation.
-func docComment(text, indent string) string {
-	text = strings.TrimSpace(text)
-	if text == "" {
+// inlineDoc turns a description into a single-line JSDoc comment. A negative
+// limit keeps the text as is, zero omits it, and a positive limit truncates at
+// a sentence or word boundary.
+func inlineDoc(text string, limit int) string {
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" || limit == 0 {
 		return ""
 	}
-	text = strings.ReplaceAll(text, "*/", "*\\/")
-	var b strings.Builder
-	b.WriteString(indent + "/**\n")
-	for _, line := range strings.Split(text, "\n") {
-		b.WriteString(indent + " * " + strings.TrimSpace(line) + "\n")
+	if limit > 0 {
+		text = truncateText(text, limit)
 	}
-	b.WriteString(indent + " */\n")
-	return b.String()
+	text = strings.ReplaceAll(text, "*/", "*\\/")
+	return "/** " + text + " */"
+}
+
+func truncateText(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	cut := string(runes[:limit])
+	if i := strings.LastIndexAny(cut, ".!?"); i > limit/2 {
+		return strings.TrimSpace(cut[:i+1])
+	}
+	if i := strings.LastIndexByte(cut, ' '); i > 0 {
+		cut = cut[:i]
+	}
+	return strings.TrimSpace(cut) + "…"
 }

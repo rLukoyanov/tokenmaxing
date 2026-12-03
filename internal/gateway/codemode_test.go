@@ -41,7 +41,7 @@ func TestGetAPIReturnsTypesAsText(t *testing.T) {
 
 	result := callTool(t, session, "get_api", map[string]any{"servers": []any{"filesystem"}})
 	text := toolResultText(t, result)
-	for _, want := range []string{"declare const servers", "read_file", "write_file", "FilesystemReadFileInput"} {
+	for _, want := range []string{"declare const servers", "type R =", "read_file(input:", "write_file(input:"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("get_api text missing %q:\n%s", want, text)
 		}
@@ -81,6 +81,51 @@ func TestGetAPIUnknownServer(t *testing.T) {
 	}
 }
 
+func TestGetAPIDetail(t *testing.T) {
+	longTool := "First sentence. " + strings.Repeat("more tool detail ", 30) + "TOOLTAIL"
+	longProp := "Short hint. " + strings.Repeat("more property detail ", 20) + "PROPTAIL"
+
+	registry := NewRegistry()
+	registry.AddServer("server", config.TransportStdio, "Test server", true)
+	registry.MarkConnected("server", []*mcp.Tool{{
+		Name:        "long_tool",
+		Description: longTool,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"arg": map[string]any{"type": "string", "description": longProp},
+			},
+		},
+	}})
+	gw := New("test", registry, nil)
+	session := newTestClient(t, gw)
+
+	brief := toolResultText(t, callTool(t, session, "get_api", map[string]any{
+		"servers": []string{"server"},
+	}))
+	if strings.Contains(brief, "TOOLTAIL") || strings.Contains(brief, "PROPTAIL") {
+		t.Fatalf("brief get_api leaked long descriptions:\n%s", brief)
+	}
+
+	full := toolResultText(t, callTool(t, session, "get_api", map[string]any{
+		"servers": []string{"server"},
+		"detail":  "full",
+	}))
+	for _, want := range []string{"TOOLTAIL", "PROPTAIL"} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("full get_api missing %q:\n%s", want, full)
+		}
+	}
+
+	bad := callTool(t, session, "get_api", map[string]any{
+		"servers": []string{"server"},
+		"detail":  "verbose",
+	})
+	if !bad.IsError {
+		t.Fatal("get_api accepted an unknown detail value")
+	}
+}
+
 func TestGetAPICapsOutput(t *testing.T) {
 	registry := NewRegistry()
 	registry.AddServer("filesystem", config.TransportStdio, "Local files", true)
@@ -91,7 +136,10 @@ func TestGetAPICapsOutput(t *testing.T) {
 	gw := NewWithOptions("test", registry, nil, Options{})
 	session := newTestClient(t, gw)
 
-	result := callTool(t, session, "get_api", map[string]any{"servers": []any{"filesystem"}})
+	result := callTool(t, session, "get_api", map[string]any{
+		"servers": []any{"filesystem"},
+		"detail":  "full",
+	})
 	if !result.IsError {
 		t.Fatal("get_api did not reject an oversized API")
 	}

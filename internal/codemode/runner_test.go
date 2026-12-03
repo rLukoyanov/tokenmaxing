@@ -3,11 +3,16 @@ package codemode
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -246,6 +251,37 @@ func TestRunnerReportsMissingDeno(t *testing.T) {
 	}
 }
 
+func TestSandboxArgsDenyAllPermissions(t *testing.T) {
+	args := sandboxArgs("main.ts")
+	for _, want := range []string{
+		"--deny-net",
+		"--deny-read",
+		"--deny-write",
+		"--deny-env",
+		"--deny-run",
+		"--deny-sys",
+		"--deny-ffi",
+	} {
+		if !slices.Contains(args, want) {
+			t.Fatalf("sandboxArgs() missing %q: %v", want, args)
+		}
+	}
+	for _, forbidden := range []string{
+		"--allow-net",
+		"--allow-read",
+		"--allow-write",
+		"--allow-env",
+		"--allow-run",
+		"--allow-ffi",
+		"--allow-all",
+		"-A",
+	} {
+		if slices.Contains(args, forbidden) {
+			t.Fatalf("sandboxArgs() contains %q: %v", forbidden, args)
+		}
+	}
+}
+
 // Real Deno integration tests. They are skipped when deno is not installed.
 
 func realDeno(t *testing.T) string {
@@ -375,6 +411,37 @@ try {
 	}
 	if output.Text != "eval-blocked\nfunction-blocked" {
 		t.Fatalf("Run() text = %q, want dynamic code disabled", output.Text)
+	}
+}
+
+func TestRealDenoBlocksLocalNetwork(t *testing.T) {
+	var hit atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hit.Store(true)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	code := fmt.Sprintf(`
+try {
+  const response = await fetch(%q);
+  console.log("allowed", response.status);
+} catch {
+  console.log("blocked");
+}`, server.URL)
+	runner := &Runner{DenoPath: realDeno(t)}
+	output, err := runner.Run(context.Background(), code, map[string][]string{}, nil)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if output.Error != "" {
+		t.Fatalf("Run() script error = %s", output.Error)
+	}
+	if output.Text != "blocked" {
+		t.Fatalf("Run() text = %q, want the local request blocked", output.Text)
+	}
+	if hit.Load() {
+		t.Fatal("sandbox reached a local HTTP server")
 	}
 }
 

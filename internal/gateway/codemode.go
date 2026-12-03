@@ -27,13 +27,15 @@ func (g *Gateway) registerCodeTools() {
 			"Call this before execute. Each tool is called as await servers[server][tool](args); " +
 			"results have the shape { text, structuredContent?, isError?, content? }. " +
 			"With no servers, declarations for every connected server are returned. " +
-			"Naming a disconnected server connects it on demand.",
+			"Naming a disconnected server connects it on demand. " +
+			"detail=\"brief\" (default) keeps short descriptions; detail=\"full\" copies the upstream prose.",
 		Annotations: readOnlyAnnotations(),
 	}, g.getAPI)
 
 	mcp.AddTool(g.server, &mcp.Tool{
 		Name: "execute",
 		Description: "Run async TypeScript in a Deno sandbox with no network or filesystem access. " +
+			"The sandbox has no sockets at all, not even to upstream hosts; call tools only through servers[...]. " +
 			"Upstream tools are available as await servers[server][tool](args); use get_api for exact signatures. " +
 			"Only output written with console.log/error is returned. Use Promise.all for parallel calls. " +
 			"timeoutMs is optional (default 30000, max 120000).",
@@ -44,6 +46,7 @@ func (g *Gateway) registerCodeTools() {
 type GetAPIInput struct {
 	Servers []string `json:"servers,omitempty" jsonschema:"upstream server names to describe; omit for all connected servers"`
 	Tools   []string `json:"tools,omitempty" jsonschema:"optional exact tool names to include"`
+	Detail  string   `json:"detail,omitempty" jsonschema:"description size: brief (default) or full"`
 }
 
 // GetAPIOutput is the output schema of get_api. The declarations are returned
@@ -55,6 +58,11 @@ type GetAPIOutput struct {
 }
 
 func (g *Gateway) getAPI(ctx context.Context, _ *mcp.CallToolRequest, input GetAPIInput) (*mcp.CallToolResult, GetAPIOutput, error) {
+	docs, ok := apiDocs(input.Detail)
+	if !ok {
+		return errorResult(`detail must be "brief" or "full"`), GetAPIOutput{}, nil
+	}
+
 	names := dedupeStrings(input.Servers)
 	if len(names) == 0 {
 		names = g.registry.ConnectedServerNames()
@@ -92,7 +100,7 @@ func (g *Gateway) getAPI(ctx context.Context, _ *mcp.CallToolRequest, input GetA
 		return textResult(message), GetAPIOutput{}, nil
 	}
 
-	types := codemode.GenerateTypeScript(apis)
+	types := codemode.GenerateTypeScriptWithDocs(apis, docs)
 	if len(problems) > 0 {
 		types = "// " + strings.Join(problems, "; ") + "\n" + types
 	}
@@ -200,6 +208,17 @@ func filterTools(tools []*mcp.Tool, names []string) []*mcp.Tool {
 		}
 	}
 	return filtered
+}
+
+func apiDocs(detail string) (codemode.Docs, bool) {
+	switch strings.ToLower(strings.TrimSpace(detail)) {
+	case "", "brief":
+		return codemode.DefaultDocs, true
+	case "full":
+		return codemode.Docs{ToolLimit: -1, PropertyLimit: -1}, true
+	default:
+		return codemode.Docs{}, false
+	}
 }
 
 func dedupeStrings(values []string) []string {
