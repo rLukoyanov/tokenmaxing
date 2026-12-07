@@ -37,6 +37,6 @@ func Execute() error {
 }
 
 func init() {
-	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "path to the configuration file")
+	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "path to the configuration file (default: TOKENMAXING_CONFIG or the user config dir)")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable verbose logging")
 }

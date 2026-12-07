@@ -81,6 +81,6 @@ on demand.`,
 }
 
 func init() {
-	serveCmd.Flags().StringVar(&denoFlag, "deno", "", "path to the deno executable")
+	serveCmd.Flags().StringVar(&denoFlag, "deno", "", `path to the deno executable (default: denoPath from config, or "deno")`)
 	rootCmd.AddCommand(serveCmd)
 }

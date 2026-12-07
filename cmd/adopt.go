@@ -211,7 +211,7 @@ func printAdoptReport(w io.Writer, report *harness.Report) {
 }
 
 func init() {
-	adoptCmd.Flags().BoolVar(&adoptDryRun, "dry-run", false, "show what would change without writing files")
-	adoptCmd.Flags().StringVar(&adoptBinary, "binary", "", "path to the tokenmaxing binary to write into client configs")
+	adoptCmd.Flags().BoolVar(&adoptDryRun, "dry-run", false, "show what would change without writing files (default false)")
+	adoptCmd.Flags().StringVar(&adoptBinary, "binary", "", "path to the tokenmaxing binary to write into client configs (default: running tokenmaxing, else tokenmaxing on PATH)")
 	rootCmd.AddCommand(adoptCmd)
 }
