@@ -3,18 +3,9 @@
 **An MCP proxy that turns upstream tools into a TypeScript API and runs your
 agent's code in a sandbox.**
 
-`tokenmaxing` sits between your MCP client and your MCP servers. Instead of
-sending every tool definition on every request — and every intermediate result
-on every turn — it exposes three tools:
-
-- `search_servers` — find an upstream server.
-- `get_api` — read the TypeScript declarations for its tools.
-- `execute` — run async TypeScript in a disposable Deno sandbox.
-
-A script can call as many upstream tools as it needs. Intermediate results stay
-inside the sandbox; only what the script writes to `console` returns to the
-model. With 75 real tools, the tool definitions shrink from 56,312 to 666
-tokens. See [docs/real-benchmark.md](docs/real-benchmark.md) for measurements.
+`tokenmaxing` sits between your MCP client and your MCP servers. It replaces a
+large tool catalog with three tools and lets the model perform a whole chain of
+calls in one script. Intermediate results never enter the conversation.
 
 It speaks MCP over stdio, so it works with any client that can launch a local
 MCP server: Claude Desktop, Claude Code, opencode, Cursor, Windsurf, MCP
@@ -22,18 +13,49 @@ Inspector, and others.
 
 ## Contents
 
+- [What it is and why](#what-it-is-and-why)
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
 - [Install](#install)
 - [Quick start](#quick-start)
-- [Migrate existing configs](#migrate-existing-configs)
+- [Command examples](#command-examples)
+- [Connection examples](#connection-examples)
 - [Configuration](#configuration)
-- [Connect your client](#connect-your-client)
 - [Tools](#tools)
-- [CLI reference](#cli-reference)
 - [Troubleshooting](#troubleshooting)
 - [Security](#security)
 - [Development](#development)
+
+## What it is and why
+
+MCP clients receive tool definitions on every request, and every tool result is
+appended to the conversation and re-sent on the next turn. With a large catalog
+or a multi-step task this is expensive even when the model uses only one or two
+tools.
+
+`tokenmaxing` changes the shape of the interaction:
+
+| Direct MCP | tokenmaxing |
+|---|---|
+| Every tool definition, every request | Three definitions |
+| One model turn per tool call | One script for the whole chain |
+| Every intermediate result stays in context | Only `console` output returns |
+
+The model works in three steps:
+
+1. `search_servers` — find the server it needs.
+2. `get_api` — read the TypeScript declarations for that server's tools.
+3. `execute` — write async TypeScript that calls as many tools as it needs.
+
+Because the script runs in one round trip, it can loop, branch, and call tools
+in parallel without asking the model between steps.
+
+Measured on four real servers (75 tools): tool definitions drop from **56,312**
+to **666 tokens**. See [docs/real-benchmark.md](docs/real-benchmark.md).
+
+The trade-off is a fixed setup cost: three tool definitions and one `get_api`
+response per server. Tiny catalogs can be cheaper without the proxy. Large
+catalogs and multi-call tasks win clearly.
 
 ## How it works
 
@@ -41,25 +63,46 @@ Inspector, and others.
 MCP client
     │ stdio
     ▼
-tokenmaxing
-    │  search_servers → get_api → execute
-    │                              │
-    │                              ▼
-    │                     Deno sandbox
-    │      (no filesystem; network only to HTTP MCP hosts)
-    ▼
-upstream MCP servers (stdio command or HTTP url)
+┌──────────────────────────────────────────────┐
+│ tokenmaxing                                  │
+│                                              │
+│  search_servers → get_api → execute          │
+│                              │               │
+│                              ▼               │
+│                     Deno sandbox             │
+│      (no filesystem; network only to HTTP    │
+│       MCP hosts)                             │
+└──────────────────────────────┬───────────────┘
+                               │  await servers[server][tool](args)
+                               ▼
+                 upstream MCP servers
+                 (stdio command or HTTP url)
 ```
 
-Compared with direct tool calling:
+A typical flow:
 
-- **Three definitions**, not the whole catalog.
-- **One round trip for a chain**: a script loops, branches, and calls tools in
-  parallel without asking the model between steps.
-- **Smaller context**: intermediate results never enter the conversation.
+```text
+search_servers {"query":"github"}
+  → github (connected=false)
 
-The trade-off is a fixed setup cost. Tiny catalogs are cheaper without a proxy;
-large catalogs and multi-call tasks win clearly.
+get_api {"servers":["github"]}
+  → TypeScript declarations for the GitHub tools
+
+execute {"code":"const r = await servers.github.search_repositories({query:\"mcp language:go\", perPage: 3}); console.log(r.text);"}
+  → only the console output
+```
+
+`get_api` and `execute` are separate on purpose: the model reads the exact
+signatures once, then writes a script that makes every call it needs.
+
+The sandbox is a fresh Deno process per `execute` call. Filesystem access,
+environment access, subprocesses, OS information, and FFI are denied. Network
+access is limited to the `host:port` pairs of configured HTTP upstreams;
+stdio-only setups get no sockets at all. Upstream credentials stay in the proxy
+and are never visible to the script.
+
+The trade-off: Deno startup adds a few tens of milliseconds to tiny local tasks,
+and wins on network-bound chains because the script can use `Promise.all`.
 
 ## Requirements
 
@@ -88,11 +131,10 @@ already on `PATH`. It also warns when Deno is missing.
 | `--no-path` | Do not modify the shell profile. |
 | `-h`, `--help` | Show help. |
 
-If the script is not executable, run `sh install.sh`. It requires a POSIX
-shell (macOS/Linux); on Windows, build manually. Restart the shell (or run the
-printed `export PATH=...` command) after installation.
+If the script is not executable, run `sh install.sh`. It requires a POSIX shell
+(macOS/Linux); on Windows, build manually. Restart the shell after installation.
 
-To build manually instead:
+Build manually instead:
 
 ```bash
 go build -o tokenmaxing .
@@ -122,7 +164,29 @@ deno --version
 
 ## Quick start
 
-Create `tokenmaxing.json`:
+If you already have MCP servers configured in Claude Desktop, Claude Code,
+opencode, Cursor, or Windsurf, skip the manual setup:
+
+```bash
+tokenmaxing adopt --dry-run   # preview the plan
+tokenmaxing adopt             # import servers and rewire the client
+```
+
+`adopt` copies the existing servers into the tokenmaxing config, replaces the
+client's MCP section with a `tokenmaxing` entry, and saves the original as
+`<file>.bak`. Restart the client, then continue with step 4. Details:
+[Command examples → adopt](#tokenmaxing-adopt).
+
+Otherwise, follow steps 1–3 for a fresh setup.
+
+### 1. Create a workspace and a config
+
+```bash
+mkdir -p "$HOME/tokenmaxing-demo"
+printf 'hello from tokenmaxing\n' > "$HOME/tokenmaxing-demo/hello.txt"
+```
+
+Create `/absolute/path/tokenmaxing.json`:
 
 ```json
 {
@@ -132,78 +196,225 @@ Create `tokenmaxing.json`:
       "args": [
         "-y",
         "@modelcontextprotocol/server-filesystem",
-        "/absolute/path/to/workspace"
+        "/absolute/path/to/tokenmaxing-demo"
       ],
-      "description": "Read and write files in my workspace"
+      "description": "Read and write files in my demo directory"
     }
   }
 }
 ```
 
-Validate it:
+Replace `/absolute/path/...` with real absolute paths.
+
+### 2. Validate it
 
 ```bash
 tokenmaxing config validate --config /absolute/path/tokenmaxing.json
 ```
 
-Then connect your client ([below](#connect-your-client)), restart it, and ask:
+```text
+/absolute/path/tokenmaxing.json: ok, 1 MCP server(s) configured, deno=deno
+```
 
-> List the files in my workspace and read `hello.txt`.
+### 3. Connect your client
 
-The model should call `search_servers` → `get_api` → `execute`.
-
-## Migrate existing configs
-
-`tokenmaxing adopt` moves MCP servers from other clients behind the proxy:
+Use one of the snippets in [Connection examples](#connection-examples). For
+example, Claude Code:
 
 ```bash
-tokenmaxing adopt --dry-run              # show the plan
-tokenmaxing adopt                        # every detected client
+claude mcp add tokenmaxing -- \
+  /absolute/path/tokenmaxing serve --config /absolute/path/tokenmaxing.json
+```
+
+Restart the client.
+
+### 4. Use it
+
+Ask:
+
+> List the files in my demo directory and read `hello.txt`.
+
+The model should call `search_servers` → `get_api` → `execute`, and the answer
+should contain the file contents.
+
+## Command examples
+
+### `tokenmaxing version`
+
+```bash
+tokenmaxing version
+```
+
+```text
+tokenmaxing dev (commit none, built unknown, go1.25.8)
+```
+
+### `tokenmaxing config validate`
+
+Check the config without connecting to anything:
+
+```bash
+tokenmaxing config validate --config /absolute/path/tokenmaxing.json
+```
+
+```text
+/absolute/path/tokenmaxing.json: ok, 2 MCP server(s) configured, deno=deno
+```
+
+A missing Deno binary produces a warning on stderr but does not fail the
+command. An invalid server or URL exits with code `1`.
+
+### `tokenmaxing serve`
+
+Start the proxy over stdio. This is what a client launches:
+
+```bash
+tokenmaxing serve \
+  --config /absolute/path/tokenmaxing.json \
+  --deno /absolute/path/to/deno
+```
+
+Logs go to stderr; stdout is reserved for MCP. Example:
+
+```text
+level=INFO msg="connected upstream server" server=filesystem tools=10
+level=INFO msg="tokenmaxing gateway ready" config=/... configured=1 connected=1 deno=deno
+```
+
+`serve` exits non-zero when no `autoConnect` upstream connects or Deno cannot
+be found. It runs until its stdin closes or it receives `SIGINT`/`SIGTERM`.
+
+### `tokenmaxing adopt`
+
+Move existing MCP servers from other clients behind the proxy:
+
+```bash
+# Preview everything that will change
+tokenmaxing adopt --dry-run
+
+# Adopt every detected client
+tokenmaxing adopt
+
+# Adopt specific clients
 tokenmaxing adopt claude-desktop opencode
 ```
 
-For each client it:
+For each client, `adopt`:
 
-1. copies the MCP server entries into the tokenmaxing config;
-2. replaces the client's MCP section with one `tokenmaxing` entry;
+1. copies its MCP server entries into the tokenmaxing config;
+2. replaces its MCP section with one `tokenmaxing` entry;
 3. saves the original as `<file>.bak`.
 
-Only the MCP section is replaced; other settings and comments elsewhere are
-preserved. Close the client before running `adopt`, then restart it afterwards.
+Supported clients: `claude-desktop`, `claude-code`, `opencode`, `cursor`, and
+`windsurf`. Without arguments, every supported client with an existing config
+is considered.
 
-| Harness | Configuration files |
-|---|---|
-| `claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), `%APPDATA%\Claude\...`, `~/.config/Claude/...` |
-| `claude-code` | `~/.claude.json` (user scope), `./.mcp.json` (project scope) |
-| `opencode` | project `opencode.json[c]`, `.opencode/opencode.json[c]`, global `~/.config/opencode/opencode.json[c]` |
-| `cursor` | `~/.cursor/mcp.json`, `./.cursor/mcp.json` |
-| `windsurf` | `~/.codeium/windsurf/mcp_config.json` |
+Example output:
 
-Flags:
+```text
+tokenmaxing config: /path/config.json
+  + filesystem (Claude Desktop)
+  + memory (opencode)
+  wrote 2 server(s)
 
-| Flag | Default | Description |
-|---|---|---|
-| `--dry-run` | `false` | Show what would change without writing. |
-| `--binary PATH` | running binary, else `tokenmaxing` on `PATH` | Binary path to put in client configs. Useful with `go run`. |
-| `--config PATH` | `TOKENMAXING_CONFIG`, else user config dir | tokenmaxing config to merge into (global flag). |
+client entry: /path/tokenmaxing serve --config /path/config.json
 
-Without arguments, every supported client with an existing config is
-considered. Full flags, defaults, and behavior: [docs/cli.md](docs/cli.md#defaults).
+Claude Desktop: /path/claude_desktop_config.json
+  imported filesystem
+  backed up to /path/claude_desktop_config.json.bak
+  now launches tokenmaxing
+```
 
 Notes:
 
-- Existing tokenmaxing servers are kept on a name conflict; the report shows
-  which source was ignored.
+| Flag | Default | Description |
+|---|---|---|
+| `--dry-run` | `false` | Show the plan without writing. |
+| `--binary PATH` | running binary or `tokenmaxing` on `PATH` | Binary to write into client configs. |
+| `--config PATH` | `TOKENMAXING_CONFIG` or user config dir | Config to merge into. |
+
+- Existing servers win on a name conflict; the report shows what was ignored.
+- Only the MCP section is replaced. Other settings and comments are preserved.
 - Disabled opencode servers are not imported.
-- A client file with an unreadable server entry is left untouched instead of
-  silently dropping that server.
-- Secrets from `env` and `headers` are copied into the tokenmaxing config,
-  which is written with mode `0600`.
-- Claude Code servers in the local scope (`projects.<cwd>.mcpServers` inside
-  `~/.claude.json`) are not migrated. Re-add them with
-  `claude mcp add -s user ...` first.
-- Project-scoped files may be under version control. Adoption writes absolute
-  paths into them, so review the changed file before committing.
+- A client file with an unreadable server entry is left untouched.
+- Close the client before adoption and restart it afterwards.
+- Claude Code local-scope servers (`projects.<cwd>.mcpServers`) are not
+  migrated; re-add them with `claude mcp add -s user ...`.
+- Secrets are copied into the tokenmaxing config, which is written with mode
+  `0600`.
+
+Full discovery rules, defaults, and output: [docs/cli.md](docs/cli.md#tokenmaxing-adopt).
+
+## Connection examples
+
+Replace `/absolute/path/...` with real absolute paths. Any local stdio client
+can launch:
+
+```bash
+/absolute/path/tokenmaxing serve --config /absolute/path/tokenmaxing.json
+```
+
+### Claude Desktop
+
+Add to `claude_desktop_config.json` and restart:
+
+```json
+{
+  "mcpServers": {
+    "tokenmaxing": {
+      "command": "/absolute/path/tokenmaxing",
+      "args": ["serve", "--config", "/absolute/path/tokenmaxing.json"]
+    }
+  }
+}
+```
+
+Config locations: `~/Library/Application Support/Claude/` (macOS),
+`%APPDATA%\Claude\` (Windows), `~/.config/Claude/` (Linux).
+
+### Claude Code
+
+```bash
+claude mcp add tokenmaxing -- \
+  /absolute/path/tokenmaxing serve --config /absolute/path/tokenmaxing.json
+```
+
+Add `-s user` to use it in all projects. Verify with `claude mcp list`.
+
+### opencode
+
+Project `opencode.json`/`opencode.jsonc` or global
+`~/.config/opencode/opencode.json`/`.jsonc`:
+
+```json
+{
+  "mcp": {
+    "tokenmaxing": {
+      "type": "local",
+      "command": [
+        "/absolute/path/tokenmaxing",
+        "serve",
+        "--config",
+        "/absolute/path/tokenmaxing.json"
+      ],
+      "enabled": true
+    }
+  }
+}
+```
+
+Restart opencode and run `opencode mcp list`.
+
+### Cursor, Windsurf, Zed, and others
+
+Use the same command/args pair. Cursor reads `~/.cursor/mcp.json` or
+`.cursor/mcp.json`; Windsurf reads `~/.codeium/windsurf/mcp_config.json`. For
+debugging without an agent, use MCP Inspector:
+
+```bash
+npx @modelcontextprotocol/inspector \
+  /absolute/path/tokenmaxing serve --config /absolute/path/tokenmaxing.json
+```
 
 ## Configuration
 
@@ -220,10 +431,10 @@ Unknown fields are ignored.
       "env": { "LOG_LEVEL": "warn" },
       "description": "Local filesystem access"
     },
-    "remote": {
-      "url": "https://example.com/mcp",
+    "github": {
+      "url": "https://api.githubcopilot.com/mcp/",
       "headers": { "Authorization": "Bearer YOUR_TOKEN" },
-      "description": "Remote MCP server",
+      "description": "GitHub repositories, issues, and pull requests",
       "autoConnect": false
     }
   }
@@ -263,70 +474,6 @@ The file is resolved from:
 
 `env` and `headers` are stored in plain text. Keep the file at `chmod 600` and
 out of version control, or inject secrets through a wrapper script.
-
-## Connect your client
-
-Any local stdio client can launch:
-
-```bash
-/absolute/path/tokenmaxing serve --config /absolute/path/tokenmaxing.json
-```
-
-### Claude Desktop
-
-Add to `claude_desktop_config.json` and restart:
-
-```json
-{
-  "mcpServers": {
-    "tokenmaxing": {
-      "command": "/absolute/path/tokenmaxing",
-      "args": ["serve", "--config", "/absolute/path/tokenmaxing.json"]
-    }
-  }
-}
-```
-
-Config locations: `~/Library/Application Support/Claude/` (macOS),
-`%APPDATA%\Claude\` (Windows), `~/.config/Claude/` (Linux).
-
-### Claude Code
-
-```bash
-claude mcp add tokenmaxing -- \
-  /absolute/path/tokenmaxing serve --config /absolute/path/tokenmaxing.json
-```
-
-Add `-s user` to use it in all projects. Verify with `claude mcp list`.
-
-### opencode
-
-Edit `opencode.json` (project) or `~/.config/opencode/opencode.json` (global):
-
-```json
-{
-  "mcp": {
-    "tokenmaxing": {
-      "type": "local",
-      "command": [
-        "/absolute/path/tokenmaxing",
-        "serve",
-        "--config",
-        "/absolute/path/tokenmaxing.json"
-      ],
-      "enabled": true
-    }
-  }
-}
-```
-
-Restart opencode and run `opencode mcp list`.
-
-### Other clients
-
-Use the same command/args pair. Cursor, Windsurf, Zed, and MCP Inspector all
-work; see the [migration table](#migrate-existing-configs) for their config
-paths. `tokenmaxing` itself is always a local stdio server.
 
 ## Tools
 
@@ -379,6 +526,23 @@ Run async TypeScript in a fresh Deno process:
 }
 ```
 
+A multi-call example that reads several files and prints only a summary:
+
+```ts
+const list = await servers.filesystem.list_directory({ path: "/tmp/docs" });
+const names = JSON.parse(list.text)
+  .filter((entry: any) => entry.name.endsWith(".md"))
+  .map((entry: any) => entry.name);
+
+const docs = await Promise.all(
+  names.map((name: string) =>
+    servers.filesystem.read_text_file({ path: `/tmp/docs/${name}` }),
+  ),
+);
+
+console.log(`${names.length} files, ${docs.reduce((n, d) => n + d.text.length, 0)} chars`);
+```
+
 - Tools return Promises; `Promise.all` works.
 - Results have the shape `{ text, structuredContent?, isError?, content? }`.
 - Only `console.log/info/warn/error/debug` output is returned.
@@ -386,31 +550,6 @@ Run async TypeScript in a fresh Deno process:
   unavailable.
 - `timeoutMs` defaults to 30000 and is clamped to 120000. Each run has a
   100-call limit.
-
-## CLI reference
-
-Full reference — discovery rules, import behavior, backups, output, and exit
-codes: **[docs/cli.md](docs/cli.md)**.
-
-```text
-tokenmaxing serve [--config PATH] [--deno PATH] [-v]
-tokenmaxing adopt [harness...] [--config PATH] [--binary PATH] [--dry-run] [-v]
-tokenmaxing config validate [--config PATH]
-tokenmaxing version
-```
-
-| Flag | Scope | Description |
-|---|---|---|
-| `--config PATH` | global | Config path. Falls back to `TOKENMAXING_CONFIG`, then the user config dir. |
-| `-v`, `--verbose` | global | Debug logging on stderr. |
-| `-h`, `--help` | global | Print help. |
-| `--deno PATH` | serve | Overrides `denoPath`. |
-| `--binary PATH` | adopt | Binary to write into client configs. |
-| `--dry-run` | adopt | Show the plan without writing. |
-
-`serve` reserves stdout for MCP; all logs go to stderr. Exit code `1` means an
-error. `serve` runs until stdin closes or it receives `SIGINT`/`SIGTERM`, and
-exits non-zero when no upstream connects or Deno cannot be found.
 
 ## Troubleshooting
 
@@ -431,8 +570,8 @@ Use `-v` for debug logs.
 
 - **Credentials stay in the proxy.** Upstream headers and env are not exposed
   to sandboxed scripts.
-- **The sandbox has no host access.** No filesystem, env, subprocesses, or FFI.
-  Network is limited to configured HTTP MCP hosts.
+- **The sandbox has no host access.** No filesystem, environment, subprocesses,
+  or FFI. Network is limited to configured HTTP MCP hosts.
 - **`execute` inherits upstream authority.** A script can call any connected
   tool, including destructive ones. Use upstream read-only modes and
   `autoConnect: false` to limit scope.
@@ -443,7 +582,7 @@ Use `-v` for debug logs.
   environments.
 
 Known limits: no hard memory cap (only a timeout), no direct tool calls, no
-built-in OAuth, and sandboxed code cannot import modules.
+built-in OAuth flow, and sandboxed code cannot import modules.
 
 ## Development
 
@@ -482,3 +621,4 @@ docs/                   benchmark report and CLI reference
 - [Deno](https://deno.com)
 - [Cloudflare: Code Mode](https://blog.cloudflare.com/code-mode/)
 - [Reference MCP servers](https://github.com/modelcontextprotocol/servers)
+- [Full CLI reference](docs/cli.md)
