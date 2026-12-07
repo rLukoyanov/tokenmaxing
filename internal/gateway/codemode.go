@@ -34,9 +34,9 @@ func (g *Gateway) registerCodeTools() {
 
 	mcp.AddTool(g.server, &mcp.Tool{
 		Name: "execute",
-		Description: "Run async TypeScript in a Deno sandbox with no network or filesystem access. " +
-			"The sandbox has no sockets at all, not even to upstream hosts; call tools only through servers[...]. " +
-			"Upstream tools are available as await servers[server][tool](args); use get_api for exact signatures. " +
+		Description: "Run async TypeScript in a Deno sandbox. Network access is limited to the host:port of " +
+			"configured HTTP upstream MCP servers; stdio-only setups have no network. Filesystem, env and " +
+			"subprocess access are denied. Call tools through await servers[server][tool](args); use get_api for exact signatures. " +
 			"Only output written with console.log/error is returned. Use Promise.all for parallel calls. " +
 			"timeoutMs is optional (default 30000, max 120000).",
 	}, g.execute)
@@ -131,6 +131,7 @@ func (g *Gateway) execute(ctx context.Context, _ *mcp.CallToolRequest, input Exe
 		DenoPath:       g.options.DenoPath,
 		Timeout:        g.options.CodeTimeout,
 		MaxOutputBytes: g.options.MaxOutputBytes,
+		AllowedHosts:   g.options.AllowedHosts,
 	}
 	output, err := runner.Run(runCtx, input.Code, g.toolManifest(), upstreamBridge{upstreams: g.upstreams})
 	if err != nil {

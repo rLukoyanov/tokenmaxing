@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -57,6 +58,46 @@ func (c *Config) Deno() string {
 		return path
 	}
 	return "deno"
+}
+
+// NetworkAllowlist returns the host:port pairs the sandbox may reach: only
+// HTTP upstream MCP servers, with the scheme's default port when the URL omits
+// it. Stdio servers contribute nothing. The result is sorted and deduplicated.
+func (c *Config) NetworkAllowlist() []string {
+	seen := make(map[string]bool)
+	var allow []string
+	for _, server := range c.Servers {
+		if strings.TrimSpace(server.URL) == "" {
+			continue
+		}
+		u, err := url.Parse(server.URL)
+		if err != nil {
+			continue
+		}
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if host == "" {
+			continue
+		}
+		port := u.Port()
+		if port == "" {
+			switch u.Scheme {
+			case "https":
+				port = "443"
+			case "http":
+				port = "80"
+			default:
+				continue
+			}
+		}
+		entry := net.JoinHostPort(host, port)
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		allow = append(allow, entry)
+	}
+	sort.Strings(allow)
+	return allow
 }
 
 // Server describes how to connect to a single MCP server.

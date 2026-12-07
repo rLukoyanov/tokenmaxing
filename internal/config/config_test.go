@@ -156,6 +156,30 @@ func TestAutoConnect(t *testing.T) {
 	}
 }
 
+func TestNetworkAllowlist(t *testing.T) {
+	cfg, err := Parse([]byte(`{"mcpServers":{
+		"a":{"url":"https://Example.com/mcp"},
+		"b":{"url":"http://localhost:3001/mcp"},
+		"c":{"url":"http://[::1]:8080/mcp"},
+		"d":{"command":"x"},
+		"e":{"url":"https://example.com/other"}
+	}}`))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	got := cfg.NetworkAllowlist()
+	want := []string{"[::1]:8080", "example.com:443", "localhost:3001"}
+	if len(got) != len(want) {
+		t.Fatalf("NetworkAllowlist() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("NetworkAllowlist() = %v, want %v", got, want)
+		}
+	}
+}
+
 func TestDenoPath(t *testing.T) {
 	cfg, err := Parse([]byte(`{"denoPath":"/opt/deno","mcpServers":{}}`))
 	if err != nil {

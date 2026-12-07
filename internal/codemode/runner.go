@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,6 +67,10 @@ type Runner struct {
 	MaxOutputBytes int
 	// MaxCodeBytes caps the size of the submitted script.
 	MaxCodeBytes int
+	// AllowedHosts are the only host:port pairs the sandbox may reach. They
+	// come from configured HTTP upstream MCP servers. Empty means no network
+	// at all.
+	AllowedHosts []string
 }
 
 // Output is the result of one sandboxed run.
@@ -130,7 +135,7 @@ func (r *Runner) Run(ctx context.Context, code string, tools map[string][]string
 		defer cancel()
 	}
 
-	cmd := exec.CommandContext(runCtx, deno, sandboxArgs(mainPath)...)
+	cmd := exec.CommandContext(runCtx, deno, sandboxArgs(mainPath, r.AllowedHosts)...)
 	cmd.Dir = dir
 	cmd.Env = sandboxEnv(dir)
 	cmd.WaitDelay = 2 * time.Second
@@ -310,18 +315,27 @@ func (r *Runner) maxCode() int {
 // the sandbox policy visible in the process table and protect against a future
 // change that accidentally adds an allow flag.
 //
-// The sandbox has no sockets at all — not even to the upstream MCP servers.
-// Upstream calls go through the stdio bridge in bootstrap.ts, which is the only
-// channel the proxy services.
-func sandboxArgs(mainPath string) []string {
-	return []string{
+// Network access is host-scoped: if allowedHosts is non-empty (configured HTTP
+// MCP servers), Deno gets --allow-net for exactly those host:port pairs and
+// nothing else. With no HTTP upstreams the sandbox has no sockets at all.
+// MCP calls still go through the stdio bridge in bootstrap.ts; the allowlist
+// exists for scripts that need to talk to the same HTTP host directly.
+func sandboxArgs(mainPath string, allowedHosts []string) []string {
+	hosts := sanitizeAllowedHosts(allowedHosts)
+	args := []string{
 		"run",
 		"--no-prompt",
 		"--no-config",
 		"--no-lock",
 		"--no-npm",
 		"--cached-only",
-		"--deny-net",
+	}
+	if len(hosts) > 0 {
+		args = append(args, "--allow-net="+strings.Join(hosts, ","))
+	} else {
+		args = append(args, "--deny-net")
+	}
+	args = append(args,
 		"--deny-read",
 		"--deny-write",
 		"--deny-env",
@@ -330,7 +344,26 @@ func sandboxArgs(mainPath string) []string {
 		"--deny-ffi",
 		"--quiet",
 		mainPath,
+	)
+	return args
+}
+
+func sanitizeAllowedHosts(hosts []string) []string {
+	seen := make(map[string]bool, len(hosts))
+	out := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		host = strings.TrimSpace(host)
+		if host == "" || strings.ContainsAny(host, ", \t\n") {
+			continue
+		}
+		if seen[host] {
+			continue
+		}
+		seen[host] = true
+		out = append(out, host)
 	}
+	sort.Strings(out)
+	return out
 }
 
 // sandboxEnv gives Deno a minimal environment: no upstream secrets, an
