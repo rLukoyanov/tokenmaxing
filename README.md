@@ -75,15 +75,30 @@ GUI clients often run with a minimal `PATH`.
 ```bash
 git clone https://github.com/rLukoyanov/tokenmaxing.git
 cd tokenmaxing
+./install.sh
+```
+
+`install.sh` builds the binary, installs it to `~/.local/bin/tokenmaxing`, and
+adds that directory to your shell profile (zsh, bash, or fish) if it is not
+already on `PATH`. It also warns when Deno is missing.
+
+| Flag | Description |
+|---|---|
+| `--prefix DIR` | Install somewhere else. |
+| `--no-path` | Do not modify the shell profile. |
+| `-h`, `--help` | Show help. |
+
+If the script is not executable, run `sh install.sh`. It requires a POSIX
+shell (macOS/Linux); on Windows, build manually. Restart the shell (or run the
+printed `export PATH=...` command) after installation.
+
+To build manually instead:
+
+```bash
 go build -o tokenmaxing .
 ```
 
-```bash
-# optional: put it on PATH
-mkdir -p "$HOME/.local/bin"
-mv tokenmaxing "$HOME/.local/bin/"
-export PATH="$HOME/.local/bin:$PATH"
-```
+Then move `tokenmaxing` to a directory on `PATH`.
 
 Install Deno:
 
@@ -450,6 +465,7 @@ Layout:
 
 ```
 main.go                 CLI entry point
+install.sh              build, install, and add the binary to PATH
 cmd/                    Cobra commands: serve, adopt, config, version
 internal/config/        config parsing, validation, path resolution
 internal/upstream/      MCP client connections (stdio, HTTP)
