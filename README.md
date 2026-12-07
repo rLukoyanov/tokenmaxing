@@ -166,11 +166,14 @@ preserved. Close the client before running `adopt`, then restart it afterwards.
 
 Flags:
 
-| Flag | Description |
-|---|---|
-| `--dry-run` | Show what would change without writing. |
-| `--binary PATH` | Binary path to put in client configs. Useful with `go run`; otherwise the running binary or `tokenmaxing` on `PATH` is used. |
-| `--config PATH` | tokenmaxing config to merge into (global flag). |
+| Flag | Default | Description |
+|---|---|---|
+| `--dry-run` | `false` | Show what would change without writing. |
+| `--binary PATH` | running binary, else `tokenmaxing` on `PATH` | Binary path to put in client configs. Useful with `go run`. |
+| `--config PATH` | `TOKENMAXING_CONFIG`, else user config dir | tokenmaxing config to merge into (global flag). |
+
+Without arguments, every supported client with an existing config is
+considered. Full flags, defaults, and behavior: [docs/cli.md](docs/cli.md#defaults).
 
 Notes:
 
@@ -371,9 +374,12 @@ Run async TypeScript in a fresh Deno process:
 
 ## CLI reference
 
+Full reference — discovery rules, import behavior, backups, output, and exit
+codes: **[docs/cli.md](docs/cli.md)**.
+
 ```text
 tokenmaxing serve [--config PATH] [--deno PATH] [-v]
-tokenmaxing adopt [harness...] [--config PATH] [--binary PATH] [--dry-run]
+tokenmaxing adopt [harness...] [--config PATH] [--binary PATH] [--dry-run] [-v]
 tokenmaxing config validate [--config PATH]
 tokenmaxing version
 ```
@@ -382,12 +388,14 @@ tokenmaxing version
 |---|---|---|
 | `--config PATH` | global | Config path. Falls back to `TOKENMAXING_CONFIG`, then the user config dir. |
 | `-v`, `--verbose` | global | Debug logging on stderr. |
+| `-h`, `--help` | global | Print help. |
 | `--deno PATH` | serve | Overrides `denoPath`. |
 | `--binary PATH` | adopt | Binary to write into client configs. |
 | `--dry-run` | adopt | Show the plan without writing. |
 
-Logs go to stderr; stdout is reserved for MCP. `serve` exits non-zero when no
-upstream can connect or Deno cannot be found.
+`serve` reserves stdout for MCP; all logs go to stderr. Exit code `1` means an
+error. `serve` runs until stdin closes or it receives `SIGINT`/`SIGTERM`, and
+exits non-zero when no upstream connects or Deno cannot be found.
 
 ## Troubleshooting
 
@@ -448,7 +456,7 @@ internal/upstream/      MCP client connections (stdio, HTTP)
 internal/gateway/       search_servers, get_api, execute
 internal/codemode/      JSON Schema → TypeScript, Deno sandbox and bridge
 internal/harness/       migration of other clients' configs
-docs/                   benchmark report
+docs/                   benchmark report and CLI reference
 ```
 
 ## Links
